@@ -1,0 +1,17 @@
+# Local secrets, TLS keys, pairing key, hub config & logs (NEVER commit)
+certs/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

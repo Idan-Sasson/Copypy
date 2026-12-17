@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Copypy — PC &amp; iPad Clipboard Sync</title>
+
+  <!-- PWA & iPadOS Safari Meta -->
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="theme-color" content="#0b1020" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Copypy" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png" />
+
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <img src="/static/icons/icon-192.png" alt="Copypy" class="brand-icon" />
+        <div>
+          <h1>Copypy</h1>
+          <div id="statusPill" class="status-pill connecting">
+            <span class="dot"></span>
+            <span id="statusText">Connecting…</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="connectBtn" class="btn btn-secondary" title="Connect iPad or another device">
+          <span class="btn-icon">📱</span>
+          <span class="btn-label">Connect iPad</span>
+        </button>
+        <button id="settingsBtn" class="btn btn-icon-only" title="Sync Settings" aria-label="Sync Settings">
+          ⚙️
+        </button>
+      </div>
+    </header>
+
+    <!-- Secure Context Warning (only shown if opened over non-HTTPS LAN) -->
+    <div id="insecureBanner" class="banner warning hidden">
+      <span>⚠️ Clipboard API on iPad requires HTTPS. Open the <strong>https://</strong> link from <strong>Connect iPad</strong>.</span>
+    </div>
+
+    <!-- Main Two-Column / Responsive Layout -->
+    <main class="main-grid">
+      <!-- Left / Primary Column: Latest Clip Hero -->
+      <section class="card hero-card" id="heroCard" tabindex="0" aria-label="Latest synced clipboard item">
+        <div class="card-header">
+          <div class="card-title-group">
+            <span class="eyebrow">LATEST SYNCED CLIP</span>
+            <div id="heroMeta" class="meta-line">Waiting for something to be copied…</div>
+          </div>
+          <div class="hero-badges">
+            <span id="copyStateBadge" class="badge hidden"></span>
+          </div>
+        </div>
+
+        <!-- Prominent 1-Tap Copy Bar (appears when iPadOS needs a tap to complete copy) -->
+        <div id="tapToCopyBar" class="tap-to-copy-bar hidden">
+          <span class="pulse-ring"></span>
+          <span>New clip received! <strong>Tap anywhere on screen to copy</strong></span>
+        </div>
+
+        <div id="heroBody" class="hero-body empty-state">
+          <div class="empty-illustration">📋</div>
+          <p class="empty-title">Ready to sync</p>
+          <p class="empty-sub">
+            Copy text, a screenshot (<code>Win+Shift+S</code>), or a PDF file on your PC and it will appear here instantly.
+          </p>
+        </div>
+
+        <div class="hero-actions" id="heroActions">
+          <button id="heroCopyBtn" class="btn btn-primary btn-lg" disabled>
+            📋 Copy to This Device
+          </button>
+          <a id="heroOpenBtn" class="btn btn-primary btn-lg hidden" target="_blank" rel="noopener">
+            📄 Open PDF
+          </a>
+          <button id="heroShareBtn" class="btn btn-accent hidden">
+            📤 Share PDF
+          </button>
+          <a id="heroDownloadBtn" class="btn btn-secondary hidden" download="copypy-file">
+            ⬇️ Save File
+          </a>
+          <button id="pushPcBtn" class="btn btn-secondary hidden" title="Grab current Windows PC clipboard now">
+            💻 Pull PC Clipboard
+          </button>
+        </div>
+      </section>
+
+      <!-- Right / Secondary Column: Send + History -->
+      <div class="side-column">
+        <!-- Send Panel -->
+        <section class="card send-card">
+          <div class="card-header">
+            <span class="eyebrow">SEND FROM THIS DEVICE</span>
+            <span id="deviceNameTag" class="device-tag"></span>
+          </div>
+
+          <div class="send-quick-row">
+            <button id="pasteAndSendBtn" class="btn btn-primary">
+              ⚡ Paste &amp; Send
+            </button>
+            <label class="btn btn-secondary file-btn">
+              📎 Send File
+              <input type="file" id="imageInput" hidden />
+            </label>
+          </div>
+
+          <div class="composer">
+            <textarea
+              id="textInput"
+              rows="3"
+              placeholder="Type, paste text, or drop any file anywhere on this page to copy &amp; send…"
+            ></textarea>
+            <button id="sendTextBtn" class="btn btn-accent">Send Text</button>
+          </div>
+        </section>
+
+        <!-- History Panel -->
+        <section class="card history-card">
+          <div class="card-header">
+            <span class="eyebrow">RECENT HISTORY (<span id="historyCount">0</span>)</span>
+            <button id="clearHistoryBtn" class="btn btn-ghost btn-sm">Clear</button>
+          </div>
+          <div id="historyList" class="history-list">
+            <div class="history-empty">No clips yet.</div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Full-Screen Drag & Drop Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-overlay-box">
+      <div class="drop-overlay-icon">📂</div>
+      <div class="drop-overlay-title">Drop file anywhere to copy &amp; send</div>
+      <div class="drop-overlay-sub">Images, PDFs, or any file (up to 25 MB)</div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- PIN / Key Login Modal -->
+  <div id="pinModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h2>Enter Pairing Key</h2>
+      <p class="modal-sub">Paste the pairing key shown in your PC Copypy app (or open the full iPad link).</p>
+      <form id="pinForm" class="pin-form">
+        <input
+          type="text"
+          id="pinInput"
+          inputmode="text"
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="Pairing Key / PIN"
+          maxlength="64"
+          required
+        />
+        <div id="pinError" class="error-text hidden">Incorrect key. Please try again.</div>
+        <button type="submit" class="btn btn-primary btn-lg">Connect</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Connect iPad Modal -->
+  <div id="connectModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2>Connect Your iPad</h2>
+        <button class="btn btn-ghost btn-sm close-modal" data-close="connectModal">✕</button>
+      </div>
+
+      <div class="connect-box">
+        <div class="connect-label">1. Open this link in Safari on your iPad (same Wi-Fi):</div>
+        <div class="url-copy-row">
+          <code id="ipadUrlText" class="url-code">Loading…</code>
+          <button id="copyIpadUrlBtn" class="btn btn-primary btn-sm">Copy</button>
+        </div>
+        <div class="pin-display">
+          Pairing PIN: <strong id="modalPinText">—</strong>
+        </div>
+      </div>
+
+      <div class="connect-box" id="certSetupBox">
+        <div class="connect-label">2. Enable Full iPad PWA &amp; Clipboard Access (One-time HTTPS Setup):</div>
+        <ol class="setup-steps">
+          <li>
+            On your iPad, open <a id="certLink" href="/cert" target="_blank" rel="noopener">this certificate link</a>
+            and tap <strong>Allow</strong> to download the Copypy profile.
+          </li>
+          <li>
+            Open iPad <strong>Settings → General → VPN &amp; Device Management</strong> → tap <strong>Copypy Local Root CA</strong> → <strong>Install</strong>.
+          </li>
+          <li>
+            Go to <strong>Settings → General → About → Certificate Trust Settings</strong> → toggle ON <strong>Copypy Local Root CA</strong>.
+          </li>
+          <li>
+            Back in Safari, tap the <strong>Share</strong> icon → <strong>Add to Home Screen</strong> to install Copypy as a PWA!
+          </li>
+        </ol>
+        <p class="setup-note">
+          <em>Quick test without installing the cert:</em> Tap <strong>Show Details → Visit this website</strong> on Safari's warning screen.
+        </p>
+      </div>
+
+      <div class="connect-box">
+        <div class="connect-label">3. Optional — 1-Tap iPad Shortcuts (No need to open Copypy):</div>
+        <div class="setup-note" style="margin-top:0;margin-bottom:6px;"><strong>PC → iPad</strong> (GET → Copy to Clipboard):</div>
+        <div class="url-copy-row">
+          <code id="shortcutUrlText" class="url-code">Loading…</code>
+          <button id="copyShortcutUrlBtn" class="btn btn-secondary btn-sm">Copy</button>
+        </div>
+        <div class="setup-note" style="margin-top:10px;margin-bottom:6px;"><strong>iPad → PC</strong> (POST, Request Body: File → Clipboard):</div>
+        <div class="url-copy-row">
+          <code id="pushShortcutUrlText" class="url-code">Loading…</code>
+          <button id="copyPushShortcutUrlBtn" class="btn btn-secondary btn-sm">Copy</button>
+        </div>
+      </div>
+
+      <div class="connect-box">
+        <div class="connect-label">Connected Devices (<span id="connectedCount">0</span>):</div>
+        <div id="devicesList" class="devices-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Sync Settings</h2>
+        <button class="btn btn-ghost btn-sm close-modal" data-close="settingsModal">✕</button>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <div class="setting-title">Auto-copy incoming on this device</div>
+          <div class="setting-desc">Automatically copy new clips when received (or show 1-tap bar if iPadOS requires a tap).</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="localAutoCopyToggle" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row" id="pcWatchRow">
+        <div>
+          <div class="setting-title">Auto-watch Windows PC clipboard</div>
+          <div class="setting-desc">Every Ctrl+C or screenshot on your PC automatically sends to your iPad.</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="pcWatchToggle" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row" id="pcRemoteCopyRow">
+        <div>
+          <div class="setting-title">Auto-copy iPad clips to PC</div>
+          <div class="setting-desc">Items sent from your iPad are copied straight into your Windows clipboard.</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="pcAutoCopyToggle" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="device-rename-block">
+          <div class="setting-title">This device's name</div>
+          <div class="rename-row">
+            <input type="text" id="deviceNameInput" maxlength="40" placeholder="e.g. My iPad" />
+            <button id="saveDeviceNameBtn" class="btn btn-secondary btn-sm">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

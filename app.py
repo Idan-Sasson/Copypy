@@ -1,0 +1,951 @@
+"""
+Copypy — Local LAN Clipboard Sync PWA Server.
+Watches the Windows PC clipboard for text and images and syncs in real time
+over WebSockets to any connected iPad / phone / browser PWA.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import io
+import json
+import secrets
+import socket
+import threading
+import time
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional
+from urllib.parse import quote
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
+
+from certs import CA_CERT_PATH, CERTS_DIR, ensure_certificates, get_local_ips
+from clipboard_watcher import (
+    IS_WINDOWS,
+    ClipboardWatcher,
+    read_windows_clipboard,
+    write_windows_clipboard_file,
+    write_windows_clipboard_image,
+    write_windows_clipboard_pdf,
+    write_windows_clipboard_text,
+)
+
+BASE_DIR = Path(__file__).parent
+STATIC_DIR = BASE_DIR / "static"
+PIN_FILE = CERTS_DIR / "pin.txt"
+MAX_HISTORY = 25
+MAX_PAYLOAD_BYTES = 35 * 1024 * 1024  # 35 MB (supports up to ~25 MB PDFs/images)
+
+
+def load_or_create_pin(override: Optional[str] = None, require_strong: bool = False) -> str:
+    if override is not None:
+        return override.strip()
+    CERTS_DIR.mkdir(parents=True, exist_ok=True)
+    if PIN_FILE.exists():
+        saved = PIN_FILE.read_text(encoding="utf-8").strip()
+        if saved and (not require_strong or len(saved) >= 10):
+            return saved
+    # Strong URL-safe 16-char secret (96 bits of entropy) for public Tailscale Funnel safety
+    pin = secrets.token_urlsafe(12) if require_strong else f"{secrets.randbelow(9000) + 1000}"
+    PIN_FILE.write_text(pin, encoding="utf-8")
+    return pin
+
+
+class AuthRateLimiter:
+    """In-memory per-IP brute-force protection for public Funnel endpoints."""
+
+    def __init__(self, max_failures: int = 8, window_sec: float = 300.0, lock_sec: float = 300.0) -> None:
+        self.max_failures = max_failures
+        self.window_sec = window_sec
+        self.lock_sec = lock_sec
+        self._failures: Dict[str, List[float]] = {}
+        self._locked_until: Dict[str, float] = {}
+
+    def is_blocked(self, ip: str) -> bool:
+        until = self._locked_until.get(ip, 0.0)
+        now = time.monotonic()
+        if until > now:
+            return True
+        if until:
+            self._locked_until.pop(ip, None)
+        return False
+
+    def record_failure(self, ip: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self.window_sec
+        recent = [t for t in self._failures.get(ip, []) if t >= cutoff]
+        recent.append(now)
+        self._failures[ip] = recent
+        if len(recent) >= self.max_failures:
+            self._locked_until[ip] = now + self.lock_sec
+            self._failures.pop(ip, None)
+
+    def record_success(self, ip: str) -> None:
+        self._failures.pop(ip, None)
+        self._locked_until.pop(ip, None)
+
+
+def _client_ip_from_headers(headers: Any, client: Any) -> str:
+    xff = headers.get("x-forwarded-for") or ""
+    if xff:
+        return xff.split(",")[0].strip()
+    return getattr(client, "host", None) or "unknown"
+
+
+def _is_direct_localhost(request: Request) -> bool:
+    if request.headers.get("tailscale-funnel-request"):
+        return False
+    if request.headers.get("x-forwarded-for"):
+        return False
+    host = getattr(request.client, "host", None)
+    return host in ("127.0.0.1", "::1")
+
+
+class ServerState:
+    def __init__(self) -> None:
+        self.pin: str = ""
+        self.https_enabled: bool = True
+        self.port: int = 8443
+        self.http_helper_port: Optional[int] = None
+        self.public_url: Optional[str] = None
+        self.funnel_active: bool = False
+        self.funnel_enable_url: Optional[str] = None
+        # Remote hub client mode (when this PC connects to a central homeserver)
+        self.remote_hub_url: Optional[str] = None
+        self.remote_connected: bool = False
+        self.remote_devices: Optional[List[Dict[str, str]]] = None
+        self.remote_forward_clip: Optional[Any] = None
+        self.remote_forward_clear: Optional[Any] = None
+        self.local_ips: List[str] = get_local_ips()
+        self.hostname: str = socket.gethostname()
+        self.history: Deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY)
+        self.clients: Dict[str, Dict[str, Any]] = {}
+        self.pc_watch_enabled: bool = IS_WINDOWS
+        self.pc_auto_copy_from_remote: bool = IS_WINDOWS
+        self.watcher: Optional[ClipboardWatcher] = None
+        self.rate_limiter = AuthRateLimiter()
+
+    def lan_url(self) -> str:
+        scheme = "https" if self.https_enabled else "http"
+        host = self.local_ips[0] if self.local_ips else "localhost"
+        return f"{scheme}://{host}:{self.port}"
+
+    def primary_url(self) -> str:
+        if self.funnel_active and self.public_url:
+            return self.public_url
+        return self.lan_url()
+
+    def all_urls(self) -> List[str]:
+        urls: List[str] = []
+        if self.funnel_active and self.public_url:
+            urls.append(self.public_url)
+        scheme = "https" if self.https_enabled else "http"
+        urls.extend([f"{scheme}://{ip}:{self.port}" for ip in self.local_ips])
+        urls.append(f"{scheme}://localhost:{self.port}")
+        return urls
+
+    def cert_download_url(self) -> Optional[str]:
+        if self.funnel_active:
+            return None  # Tailscale Funnel uses a real trusted Let's Encrypt cert!
+        if not self.https_enabled:
+            return None
+        host = self.local_ips[0] if self.local_ips else "localhost"
+        if self.http_helper_port:
+            return f"http://{host}:{self.http_helper_port}/cert"
+        return f"https://{host}:{self.port}/cert"
+
+    def device_list(self) -> List[Dict[str, str]]:
+        if self.remote_hub_url and self.remote_devices is not None:
+            return list(self.remote_devices)
+        return [
+            {"id": cid, "name": info["name"], "platform": info["platform"]}
+            for cid, info in self.clients.items()
+        ]
+
+    def settings_payload(self) -> Dict[str, Any]:
+        return {
+            "is_windows": IS_WINDOWS,
+            "pc_watch_enabled": self.pc_watch_enabled,
+            "pc_auto_copy_from_remote": self.pc_auto_copy_from_remote,
+        }
+
+    def server_info_payload(self) -> Dict[str, Any]:
+        return {
+            "primary_url": self.primary_url(),
+            "lan_url": self.lan_url(),
+            "public_url": self.public_url,
+            "funnel_active": self.funnel_active,
+            "funnel_enable_url": self.funnel_enable_url,
+            "remote_hub_url": self.remote_hub_url,
+            "remote_connected": self.remote_connected,
+            "urls": self.all_urls(),
+            "cert_url": self.cert_download_url(),
+            "https": self.https_enabled or self.funnel_active,
+            "pin_required": bool(self.pin),
+            "pin": self.pin,
+            "hostname": self.hostname,
+        }
+
+    async def broadcast(self, message: Dict[str, Any], exclude_id: Optional[str] = None) -> None:
+        raw = json.dumps(message)
+        stale: List[str] = []
+        for cid, info in list(self.clients.items()):
+            if cid == exclude_id:
+                continue
+            ws: WebSocket = info["ws"]
+            try:
+                await ws.send_text(raw)
+            except Exception:
+                stale.append(cid)
+        for cid in stale:
+            self.clients.pop(cid, None)
+
+    async def add_and_broadcast_clip(
+        self,
+        kind: str,
+        content: str,
+        source: str,
+        from_pc_watcher: bool = False,
+        sender_id: Optional[str] = None,
+        filename: Optional[str] = None,
+        mime_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        width: Optional[int] = None
+        height: Optional[int] = None
+        size_bytes = len(content.encode("utf-8"))
+        clean_filename = (filename or "").strip()[:120] or None
+        clean_mime = (mime_type or "").strip()[:100] or None
+
+        if kind == "image":
+            # Normalize any uploaded image (JPEG/WebP/HEIC-converted) to PNG data URL
+            # because Safari's ClipboardItem API works most reliably with image/png.
+            if "," in content:
+                header, b64_part = content.split(",", 1)
+            else:
+                header, b64_part = "data:image/png;base64", content
+            raw_bytes = base64.b64decode(b64_part)
+            size_bytes = len(raw_bytes)
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                width, height = img.size
+                if "image/png" not in header:
+                    buf = io.BytesIO()
+                    img.convert("RGBA").save(buf, format="PNG", optimize=True)
+                    png_bytes = buf.getvalue()
+                    size_bytes = len(png_bytes)
+                    content = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+            clean_mime = "image/png"
+        elif kind == "pdf":
+            if "," in content:
+                _, b64_part = content.split(",", 1)
+            else:
+                b64_part = content
+            raw_bytes = base64.b64decode(b64_part)
+            size_bytes = len(raw_bytes)
+            content = "data:application/pdf;base64," + base64.b64encode(raw_bytes).decode("ascii")
+            if not clean_filename:
+                clean_filename = "document.pdf"
+            elif not clean_filename.lower().endswith(".pdf"):
+                clean_filename += ".pdf"
+            clean_mime = "application/pdf"
+        elif kind == "file":
+            if "," in content:
+                header, b64_part = content.split(",", 1)
+                if not clean_mime and header.startswith("data:") and ";" in header:
+                    clean_mime = header[5 : header.index(";")] or "application/octet-stream"
+            else:
+                b64_part = content
+            raw_bytes = base64.b64decode(b64_part)
+            size_bytes = len(raw_bytes)
+            clean_mime = clean_mime or "application/octet-stream"
+            clean_filename = clean_filename or "file.bin"
+            content = f"data:{clean_mime};base64," + base64.b64encode(raw_bytes).decode("ascii")
+
+        item: Dict[str, Any] = {
+            "id": uuid.uuid4().hex[:12],
+            "kind": kind,
+            "content": content,
+            "source": source,
+            "filename": clean_filename,
+            "mime_type": clean_mime,
+            "timestamp": int(time.time() * 1000),
+            "size_bytes": size_bytes,
+            "width": width,
+            "height": height,
+            "from_pc": from_pc_watcher,
+        }
+
+        # In remote hub client mode, forward local PC clips up to the central homeserver
+        if self.remote_hub_url and self.remote_forward_clip is not None:
+            forwarded = await self.remote_forward_clip(
+                kind=kind,
+                content=content,
+                source=source,
+                filename=clean_filename,
+                mime_type=clean_mime,
+            )
+            if not from_pc_watcher and self.pc_auto_copy_from_remote and IS_WINDOWS:
+                self._write_to_windows_clipboard(kind, content, clean_filename)
+            if forwarded:
+                return item
+
+        self.history.appendleft(item)
+
+        # If clip came from a remote device (or browser drop), copy it to the Windows PC clipboard
+        if not from_pc_watcher and self.pc_auto_copy_from_remote and IS_WINDOWS:
+            self._write_to_windows_clipboard(kind, content, clean_filename)
+
+        await self.broadcast({"type": "clip", "item": item, "sender_id": sender_id})
+        return item
+
+    def _write_to_windows_clipboard(
+        self, kind: str, content: str, clean_filename: Optional[str] = None
+    ) -> None:
+        if not IS_WINDOWS:
+            return
+        try:
+            if kind == "text":
+                h = write_windows_clipboard_text(content)
+            elif kind == "image":
+                h = write_windows_clipboard_image(content)
+            elif kind == "pdf":
+                h = write_windows_clipboard_pdf(content, clean_filename)
+            elif kind == "file":
+                h = write_windows_clipboard_file(content, clean_filename)
+            else:
+                h = None
+            if self.watcher is not None:
+                self.watcher.mark_self_write(h)
+        except Exception as exc:
+            print(f"[Copypy] Failed to write to Windows clipboard: {exc}")
+
+    async def apply_remote_clip(self, item: Dict[str, Any], is_from_me: bool = False) -> None:
+        """Apply a clip received from the remote homeserver hub onto this PC."""
+        item_id = item.get("id")
+        if item_id and any(existing.get("id") == item_id for existing in self.history):
+            return
+        self.history.appendleft(item)
+        if not is_from_me and self.pc_auto_copy_from_remote and IS_WINDOWS:
+            self._write_to_windows_clipboard(
+                item.get("kind", "text"),
+                item.get("content", ""),
+                item.get("filename"),
+            )
+        await self.broadcast({"type": "clip", "item": item, "sender_id": None})
+
+
+state = ServerState()
+
+
+def _check_pin(pin: Optional[str]) -> bool:
+    if not state.pin:
+        return True
+    candidate = (pin or "").strip()
+    return secrets.compare_digest(candidate, state.pin)
+
+
+def _require_auth(request: Request, pin: Optional[str]) -> None:
+    ip = _client_ip_from_headers(request.headers, request.client)
+    if state.rate_limiter.is_blocked(ip):
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 5 minutes.")
+    if not _check_pin(pin):
+        if pin is not None and pin.strip():
+            state.rate_limiter.record_failure(ip)
+        raise HTTPException(status_code=401, detail="Invalid PIN/token")
+    state.rate_limiter.record_success(ip)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    loop = asyncio.get_running_loop()
+
+    # Silence harmless Windows ProactorEventLoop WinError 10054 noise when
+    # browsers abort/close TLS sockets (e.g. during self-signed cert prompts).
+    if IS_WINDOWS:
+        default_handler = loop.get_exception_handler()
+
+        def _win_exception_handler(ev_loop: asyncio.AbstractEventLoop, context: Dict[str, Any]) -> None:
+            exc = context.get("exception")
+            if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+                return
+            if default_handler is not None:
+                default_handler(ev_loop, context)
+            else:
+                ev_loop.default_exception_handler(context)
+
+        loop.set_exception_handler(_win_exception_handler)
+
+    async def on_pc_clipboard_change(kind: str, content: str, filename: Optional[str]) -> None:
+        await state.add_and_broadcast_clip(
+            kind=kind,
+            content=content,
+            source=f"{state.hostname} (PC)",
+            from_pc_watcher=True,
+            filename=filename,
+        )
+
+    watcher = ClipboardWatcher(loop=loop, on_change=on_pc_clipboard_change)
+    watcher.enabled = state.pc_watch_enabled
+    watcher.start()
+    state.watcher = watcher
+    try:
+        yield
+    finally:
+        watcher.stop()
+
+
+app = FastAPI(title="Copypy", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+async def index():
+    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/desktop")
+async def desktop_ui(request: Request):
+    if not _is_direct_localhost(request):
+        raise HTTPException(status_code=403, detail="Desktop UI is local-only")
+    return FileResponse(STATIC_DIR / "desktop.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/tray-drop")
+async def tray_drop_ui(request: Request):
+    if not _is_direct_localhost(request):
+        raise HTTPException(status_code=403, detail="Tray drop UI is local-only")
+    return FileResponse(STATIC_DIR / "tray_drop.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/manifest.json")
+async def manifest():
+    return FileResponse(
+        STATIC_DIR / "manifest.json",
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/sw.js")
+async def service_worker():
+    return FileResponse(
+        STATIC_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+    )
+
+
+@app.get("/cert")
+async def download_ca_cert():
+    if not CA_CERT_PATH.exists():
+        raise HTTPException(status_code=404, detail="CA certificate not generated")
+    return FileResponse(
+        CA_CERT_PATH,
+        media_type="application/x-x509-ca-cert",
+        filename="copypy-ca.crt",
+    )
+
+
+@app.get("/api/info")
+async def get_info(request: Request, pin: Optional[str] = Query(default=None)):
+    ip = _client_ip_from_headers(request.headers, request.client)
+    if state.rate_limiter.is_blocked(ip):
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Try again later.")
+    authorized = _check_pin(pin)
+    if not authorized and pin is not None and pin.strip():
+        state.rate_limiter.record_failure(ip)
+    elif authorized:
+        state.rate_limiter.record_success(ip)
+    return JSONResponse(
+        {
+            "authorized": authorized,
+            "pin_required": bool(state.pin),
+            "https": state.https_enabled or state.funnel_active,
+            "funnel_active": state.funnel_active,
+            "cert_url": state.cert_download_url() if authorized else None,
+            "hostname": state.hostname if authorized else None,
+            "primary_url": state.primary_url() if authorized else None,
+            "urls": state.all_urls() if authorized else [],
+            "settings": state.settings_payload() if authorized else None,
+        }
+    )
+
+
+class SettingsUpdate(BaseModel):
+    pc_watch_enabled: Optional[bool] = None
+    pc_auto_copy_from_remote: Optional[bool] = None
+
+
+@app.post("/api/settings")
+async def update_settings(request: Request, body: SettingsUpdate, pin: Optional[str] = Query(default=None)):
+    _require_auth(request, pin)
+    if body.pc_watch_enabled is not None:
+        state.pc_watch_enabled = bool(body.pc_watch_enabled)
+        if state.watcher is not None:
+            state.watcher.enabled = state.pc_watch_enabled
+    if body.pc_auto_copy_from_remote is not None:
+        state.pc_auto_copy_from_remote = bool(body.pc_auto_copy_from_remote)
+    payload = state.settings_payload()
+    await state.broadcast({"type": "settings", "settings": payload})
+    return payload
+
+
+@app.post("/api/push-pc-clipboard")
+async def push_pc_clipboard(request: Request, pin: Optional[str] = Query(default=None)):
+    _require_auth(request, pin)
+    if not IS_WINDOWS:
+        raise HTTPException(status_code=400, detail="PC clipboard capture is only available on Windows")
+    result = read_windows_clipboard()
+    if result is None:
+        raise HTTPException(status_code=404, detail="PC clipboard is empty or has unsupported content")
+    kind, content, content_hash, filename = result
+    if state.watcher is not None:
+        state.watcher.mark_self_write(content_hash)
+    item = await state.add_and_broadcast_clip(
+        kind=kind,
+        content=content,
+        source=f"{state.hostname} (PC)",
+        from_pc_watcher=True,
+        filename=filename,
+    )
+    return {"ok": True, "id": item["id"], "kind": item["kind"]}
+
+
+@app.post("/api/clear")
+async def clear_history(request: Request, pin: Optional[str] = Query(default=None)):
+    _require_auth(request, pin)
+    if state.remote_hub_url and state.remote_forward_clear is not None:
+        await state.remote_forward_clear()
+        return {"ok": True}
+    state.history.clear()
+    await state.broadcast({"type": "cleared"})
+    return {"ok": True}
+
+
+def _build_content_disposition(disp: str, filename: str, fallback: str) -> str:
+    """Build an RFC 5987 Content-Disposition header safe for non-ASCII filenames (e.g. Hebrew)."""
+    clean = filename.replace('"', "").replace("\r", "").replace("\n", "").strip()
+    ascii_only = clean.encode("ascii", "ignore").decode("ascii").strip()
+    if not ascii_only or ascii_only.startswith("."):
+        ascii_only = fallback
+    utf8_quoted = quote(clean or fallback, safe="")
+    return f'{disp}; filename="{ascii_only}"; filename*=UTF-8\'\'{utf8_quoted}'
+
+
+def _clip_to_http_response(item: Dict[str, Any], download: bool = False) -> Response:
+    if item["kind"] == "text":
+        return PlainTextResponse(
+            content=item["content"],
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    content = item["content"]
+    b64_part = content.split(",", 1)[1] if "," in content else content
+    raw_bytes = base64.b64decode(b64_part)
+
+    if item["kind"] == "pdf":
+        fallback = f"copypy-{item.get('id', 'doc')}.pdf"
+        fname = item.get("filename") or fallback
+        disp = "attachment" if download else "inline"
+        return Response(
+            content=raw_bytes,
+            media_type="application/pdf",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": _build_content_disposition(disp, fname, fallback),
+            },
+        )
+
+    if item["kind"] == "file":
+        fallback = f"copypy-{item.get('id', 'file')}.bin"
+        fname = item.get("filename") or fallback
+        mime = item.get("mime_type") or "application/octet-stream"
+        disp = "attachment" if download else "inline"
+        return Response(
+            content=raw_bytes,
+            media_type=mime,
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": _build_content_disposition(disp, fname, fallback),
+            },
+        )
+
+    fallback = f"copypy-{item.get('id', 'img')}.png"
+    fname = item.get("filename") or fallback
+    disp = "attachment" if download else "inline"
+    return Response(
+        content=raw_bytes,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": _build_content_disposition(disp, fname, fallback),
+        },
+    )
+
+
+@app.get("/api/latest")
+async def get_latest_clip(request: Request, pin: Optional[str] = Query(default=None)):
+    """
+    Returns the latest synced clip directly as text/plain, image/png, or application/pdf.
+    Designed for Apple Shortcuts: 'Get Contents of URL' -> 'Copy to Clipboard'.
+    """
+    _require_auth(request, pin)
+
+    item = state.history[0] if state.history else None
+
+    # Fallback: if history is empty on a fresh start, read current Windows clipboard live
+    if item is None and IS_WINDOWS:
+        result = read_windows_clipboard()
+        if result is not None:
+            kind, content, _, filename = result
+            item = {"id": "live", "kind": kind, "content": content, "filename": filename}
+
+    if item is None:
+        raise HTTPException(status_code=404, detail="No clipboard item available yet")
+
+    return _clip_to_http_response(item)
+
+
+@app.get("/api/clip/{clip_id}")
+async def get_clip_file(
+    request: Request,
+    clip_id: str,
+    pin: Optional[str] = Query(default=None),
+    download: bool = Query(default=False),
+):
+    """Serve a specific synced clip as a raw HTTP file (ideal for opening/saving PDFs on iPadOS)."""
+    _require_auth(request, pin)
+    for item in state.history:
+        if item["id"] == clip_id:
+            return _clip_to_http_response(item, download=download)
+    raise HTTPException(status_code=404, detail="Clip not found")
+
+
+@app.post("/api/push")
+async def push_from_shortcut(
+    request: Request,
+    pin: Optional[str] = Query(default=None),
+    device: str = Query(default="iPad Shortcut"),
+    filename: Optional[str] = Query(default=None),
+    as_file: bool = Query(default=False),
+):
+    """
+    Receive raw text, image, or PDF from an Apple Shortcut ('Get Contents of URL',
+    Method: POST, Request Body: File -> Clipboard) and copy it straight to the PC clipboard.
+    """
+    _require_auth(request, pin)
+
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty request body")
+    if len(raw) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Payload too large")
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    clean_device = device.strip()[:40] or "iPad Shortcut"
+
+    # 1. PDF detection (magic bytes or Content-Type)
+    if raw.startswith(b"%PDF-") or "application/pdf" in content_type:
+        data_url = "data:application/pdf;base64," + base64.b64encode(raw).decode("ascii")
+        item = await state.add_and_broadcast_clip(
+            kind="pdf",
+            content=data_url,
+            source=clean_device,
+            from_pc_watcher=False,
+            filename=filename or "ipad-document.pdf",
+        )
+        return {"ok": True, "id": item["id"], "kind": "pdf"}
+
+    # 2. Image detection (Content-Type or Pillow format sniff, including HEIC/HEIF from iPadOS)
+    is_image = "image/" in content_type
+    if not is_image:
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                img.verify()
+            is_image = True
+        except Exception:
+            is_image = False
+
+    if is_image:
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                buf = io.BytesIO()
+                img.convert("RGBA").save(buf, format="PNG", optimize=True)
+                png_bytes = buf.getvalue()
+        except UnidentifiedImageError:
+            print(
+                f"[Copypy] /api/push could not decode image "
+                f"(content-type={content_type!r}, bytes={len(raw)}, head={raw[:16].hex()})"
+            )
+            raise HTTPException(
+                status_code=415,
+                detail=f"Unsupported image format ({content_type or 'unknown'})",
+            )
+        data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+        item = await state.add_and_broadcast_clip(
+            kind="image",
+            content=data_url,
+            source=clean_device,
+            from_pc_watcher=False,
+            filename=filename,
+        )
+        return {"ok": True, "id": item["id"], "kind": "image"}
+
+    # 3. General binary/file upload (e.g. from PC Tray Drop popup)
+    if as_file:
+        mime = content_type.split(";", 1)[0].strip() or "application/octet-stream"
+        data_url = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+        item = await state.add_and_broadcast_clip(
+            kind="file",
+            content=data_url,
+            source=clean_device,
+            from_pc_watcher=False,
+            filename=filename or "file.bin",
+            mime_type=mime,
+        )
+        return {"ok": True, "id": item["id"], "kind": "file"}
+
+    # 4. JSON body fallback (e.g. {"text": "..."} or {"content": "..."})
+    text_value: Optional[str] = None
+    if "application/json" in content_type:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                candidate = parsed.get("text") or parsed.get("content")
+                if isinstance(candidate, str):
+                    text_value = candidate
+        except Exception:
+            pass
+
+    if text_value is None:
+        text_value = raw.decode("utf-8", errors="replace")
+
+    if not text_value:
+        raise HTTPException(status_code=400, detail="No text content found")
+
+    item = await state.add_and_broadcast_clip(
+        kind="text",
+        content=text_value,
+        source=clean_device,
+        from_pc_watcher=False,
+    )
+    return {"ok": True, "id": item["id"], "kind": "text"}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(
+    websocket: WebSocket,
+    pin: Optional[str] = Query(default=None),
+    device: str = Query(default="Browser"),
+    platform: str = Query(default="unknown"),
+):
+    await websocket.accept()
+    ip = _client_ip_from_headers(websocket.headers, websocket.client)
+    if state.rate_limiter.is_blocked(ip):
+        await websocket.send_text(json.dumps({"type": "error", "message": "Too many failed attempts"}))
+        await websocket.close(code=4003, reason="Rate limited")
+        return
+    if not _check_pin(pin):
+        if pin is not None and pin.strip():
+            state.rate_limiter.record_failure(ip)
+        await websocket.send_text(json.dumps({"type": "auth_required"}))
+        await websocket.close(code=4001, reason="Invalid PIN")
+        return
+    state.rate_limiter.record_success(ip)
+
+    client_id = uuid.uuid4().hex[:10]
+    state.clients[client_id] = {
+        "ws": websocket,
+        "name": device[:40],
+        "platform": platform[:20],
+    }
+
+    try:
+        await websocket.send_text(
+            json.dumps(
+                {
+                    "type": "init",
+                    "client_id": client_id,
+                    "history": list(state.history),
+                    "devices": state.device_list(),
+                    "settings": state.settings_payload(),
+                    "server_info": state.server_info_payload(),
+                }
+            )
+        )
+        await state.broadcast({"type": "devices", "devices": state.device_list()}, exclude_id=client_id)
+
+        while True:
+            raw = await websocket.receive_text()
+            if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+                await websocket.send_text(json.dumps({"type": "error", "message": "Payload too large (max 20 MB)"}))
+                continue
+
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+
+            msg_type = msg.get("type")
+            if msg_type == "ping":
+                await websocket.send_text(json.dumps({"type": "pong", "ts": int(time.time() * 1000)}))
+            elif msg_type == "clip":
+                kind = msg.get("kind")
+                content = msg.get("content")
+                source = msg.get("source") or state.clients[client_id]["name"]
+                filename = msg.get("filename")
+                mime_type = msg.get("mime_type")
+                if kind in ("text", "image", "pdf", "file") and isinstance(content, str) and content:
+                    await state.add_and_broadcast_clip(
+                        kind=kind,
+                        content=content,
+                        source=str(source)[:40],
+                        from_pc_watcher=False,
+                        sender_id=client_id,
+                        filename=str(filename)[:120] if filename else None,
+                        mime_type=str(mime_type)[:100] if mime_type else None,
+                    )
+            elif msg_type == "rename":
+                new_name = str(msg.get("name") or "").strip()[:40]
+                if new_name:
+                    state.clients[client_id]["name"] = new_name
+                    await state.broadcast({"type": "devices", "devices": state.device_list()})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        state.clients.pop(client_id, None)
+        await state.broadcast({"type": "devices", "devices": state.device_list()})
+
+
+def _start_http_cert_helper(http_port: int, https_port: int) -> Optional[HTTPServer]:
+    """
+    Lightweight HTTP companion server that serves /cert (so iPadOS can download
+    the local Root CA without an HTTPS warning) and redirects everything else to HTTPS.
+    """
+
+    class HelperHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return  # Keep console clean
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/cert") and CA_CERT_PATH.exists():
+                data = CA_CERT_PATH.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-x509-ca-cert")
+                self.send_header("Content-Disposition", 'attachment; filename="copypy-ca.crt"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            host = self.headers.get("Host", "").split(":")[0] or (
+                state.local_ips[0] if state.local_ips else "localhost"
+            )
+            target = f"https://{host}:{https_port}{self.path}"
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.end_headers()
+
+    try:
+        server = HTTPServer(("0.0.0.0", http_port), HelperHandler)
+    except OSError:
+        return None
+
+    thread = threading.Thread(target=server.serve_forever, name="HttpCertHelper", daemon=True)
+    thread.start()
+    return server
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Copypy — Clipboard Sync PWA Server")
+    parser.add_argument("--host", type=str, default="0.0.0.0", help="Bind host (default: 0.0.0.0; use 127.0.0.1 behind Tailscale Funnel)")
+    parser.add_argument("--port", type=int, default=8443, help="Server port (default: 8443; use 8787 with --http --funnel)")
+    parser.add_argument("--http-port", type=int, default=8000, help="HTTP cert-download/redirect helper port (default: 8000)")
+    parser.add_argument("--http", action="store_true", help="Run plain HTTP (ideal behind Tailscale Funnel / reverse proxy)")
+    parser.add_argument("--funnel", action="store_true", help="Auto-detect/configure Tailscale Funnel and enforce a strong pairing key")
+    parser.add_argument("--public-url", type=str, default=None, help="Public HTTPS URL (e.g. https://homeserver.tail6524f4.ts.net)")
+    parser.add_argument("--pin", type=str, default=None, help="Set a custom pairing key/PIN (use '' to disable)")
+    parser.add_argument("--no-watch", action="store_true", help="Disable automatic Windows PC clipboard watching on startup")
+    args = parser.parse_args()
+
+    state.https_enabled = not args.http
+    state.port = args.port
+    state.pin = load_or_create_pin(args.pin, require_strong=bool(args.funnel or args.public_url))
+    state.pc_watch_enabled = IS_WINDOWS and (not args.no_watch)
+
+    if args.public_url:
+        state.public_url = args.public_url.rstrip("/")
+        state.funnel_active = True
+    elif args.funnel:
+        from tunnel import ensure_tailscale_funnel
+
+        fst = ensure_tailscale_funnel(args.port, auto_start_tailscale=False)
+        state.public_url = fst.public_url
+        state.funnel_active = fst.funnel_active
+        state.funnel_enable_url = fst.enable_url
+
+    ssl_certfile: Optional[str] = None
+    ssl_keyfile: Optional[str] = None
+    helper_server: Optional[HTTPServer] = None
+
+    if state.https_enabled:
+        cert_path, key_path, _, local_ips = ensure_certificates()
+        state.local_ips = local_ips
+        ssl_certfile = str(cert_path)
+        ssl_keyfile = str(key_path)
+        helper_server = _start_http_cert_helper(args.http_port, args.port)
+        if helper_server is not None:
+            state.http_helper_port = args.http_port
+    else:
+        state.local_ips = get_local_ips()
+
+    primary_url = state.primary_url()
+    pair_url = f"{primary_url}/?pin={state.pin}" if state.pin else primary_url
+
+    print("\n" + "=" * 62)
+    print("  Copypy — PC <-> iPad Clipboard Sync Hub")
+    print("=" * 62)
+    print(f"  Bind:          {'https' if state.https_enabled else 'http'}://{args.host}:{state.port}")
+    print(f"  iPad URL:      {pair_url}")
+    if state.pin:
+        print(f"  Pairing Key:   {state.pin}")
+    if state.https_enabled and state.cert_download_url():
+        print(f"  iPad Cert URL: {state.cert_download_url()}")
+    print(f"  PC Auto-Watch: {'ON' if state.pc_watch_enabled else 'OFF'}")
+    print("=" * 62 + "\n")
+
+    try:
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=state.port,
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
+            ws_max_size=MAX_PAYLOAD_BYTES,
+            log_level="warning",
+        )
+    finally:
+        if helper_server is not None:
+            helper_server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

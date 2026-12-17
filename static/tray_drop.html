@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Copypy Drop</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #0c1120;
+      color: #f1f5f9;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+      overflow: hidden;
+    }
+    .wrap {
+      width: 100%;
+      height: 100%;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      border: 1px solid rgba(96, 165, 250, 0.45);
+      background: radial-gradient(circle at top right, #172554 0%, #0c1120 70%);
+    }
+    .close-btn {
+      position: absolute;
+      top: 7px;
+      right: 7px;
+      width: 22px;
+      height: 22px;
+      border: none;
+      border-radius: 6px;
+      background: rgba(148, 163, 184, 0.14);
+      color: #94a3b8;
+      font-size: 12px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 2;
+    }
+    .close-btn:hover {
+      background: rgba(148, 163, 184, 0.28);
+      color: #f8fafc;
+    }
+    .zone {
+      flex: 1;
+      border: 2px dashed rgba(96, 165, 250, 0.65);
+      border-radius: 12px;
+      background: rgba(37, 99, 235, 0.12);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 10px;
+      gap: 4px;
+      transition: background 0.15s, border-color 0.15s, transform 0.12s;
+    }
+    .zone.over {
+      border-color: #93c5fd;
+      background: rgba(59, 130, 246, 0.28);
+      transform: scale(0.985);
+    }
+    .zone.done {
+      border-color: #22c55e;
+      background: rgba(34, 197, 94, 0.2);
+    }
+    .zone.err {
+      border-color: #ef4444;
+      background: rgba(239, 68, 68, 0.18);
+    }
+    .icon { font-size: 30px; line-height: 1; }
+    .title { font-size: 13.5px; font-weight: 700; color: #eff6ff; }
+    .sub {
+      font-size: 11px;
+      color: #bfdbfe;
+      max-width: 215px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <button id="closeBtn" class="close-btn" title="Hide">✕</button>
+    <div id="zone" class="zone">
+      <div id="icon" class="icon">📂</div>
+      <div id="title" class="title">Drop file here</div>
+      <div id="sub" class="sub">Copy &amp; send to iPad</div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const pin = new URLSearchParams(location.search).get("pin") || "";
+      const zone = document.getElementById("zone");
+      const icon = document.getElementById("icon");
+      const title = document.getElementById("title");
+      const sub = document.getElementById("sub");
+      const closeBtn = document.getElementById("closeBtn");
+
+      function resetUI() {
+        zone.className = "zone";
+        icon.textContent = "📂";
+        title.textContent = "Drop file here";
+        sub.textContent = "Copy & send to iPad";
+      }
+
+      closeBtn.addEventListener("click", () => {
+        window.pywebview?.api?.hide_drop_popup();
+      });
+
+      window.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        zone.classList.add("over");
+        title.textContent = "Release to send!";
+      });
+
+      window.addEventListener("dragleave", (e) => {
+        if (e.relatedTarget === null) {
+          zone.classList.remove("over");
+          title.textContent = "Drop file here";
+        }
+      });
+
+      window.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        zone.classList.remove("over");
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (!files.length) return;
+
+        window.pywebview?.api?.notify_drop_busy(true);
+        icon.textContent = "⏳";
+        title.textContent = "Sending…";
+        sub.textContent = files.length === 1 ? files[0].name : `${files.length} files`;
+
+        try {
+          for (const file of files) {
+            if (file.size > 25 * 1024 * 1024) {
+              throw new Error("Max 25 MB");
+            }
+            const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+            const isImage = (file.type && file.type.startsWith("image/")) || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name);
+            const params = new URLSearchParams({
+              pin,
+              device: "PC Tray",
+              filename: file.name || "file",
+            });
+            if (!isPdf && !isImage) {
+              params.set("as_file", "true");
+            }
+            const res = await fetch(`/api/push?${params.toString()}`, {
+              method: "POST",
+              headers: { "Content-Type": file.type || "application/octet-stream" },
+              body: file,
+            });
+            if (!res.ok) throw new Error("Upload failed");
+          }
+
+          zone.className = "zone done";
+          icon.textContent = "✅";
+          title.textContent = "Sent to iPad!";
+          sub.textContent = files.length === 1 ? files[0].name : `${files.length} files sent`;
+
+          setTimeout(() => {
+            resetUI();
+            window.pywebview?.api?.notify_drop_busy(false);
+            window.pywebview?.api?.hide_drop_popup();
+          }, 850);
+        } catch (err) {
+          zone.className = "zone err";
+          icon.textContent = "⚠️";
+          title.textContent = "Send failed";
+          sub.textContent = err?.message || "Try again";
+          setTimeout(() => {
+            resetUI();
+            window.pywebview?.api?.notify_drop_busy(false);
+            window.pywebview?.api?.hide_drop_popup();
+          }, 1400);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

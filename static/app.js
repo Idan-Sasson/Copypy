@@ -1,0 +1,1086 @@
+(() => {
+  "use strict";
+
+  // --- Platform & Device Detection ---
+  function detectPlatform() {
+    const ua = navigator.userAgent || "";
+    const isIpad =
+      /iPad/i.test(ua) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    if (isIpad) return { platform: "ipad", defaultName: "iPad" };
+    if (/iPhone/i.test(ua)) return { platform: "iphone", defaultName: "iPhone" };
+    if (/Android/i.test(ua)) return { platform: "android", defaultName: "Android" };
+    if (/Win/i.test(ua)) return { platform: "windows", defaultName: "Windows Browser" };
+    if (/Mac/i.test(ua)) return { platform: "mac", defaultName: "Mac" };
+    return { platform: "web", defaultName: "Browser" };
+  }
+
+  const detected = detectPlatform();
+
+  // --- App State ---
+  const state = {
+    pin: "",
+    clientId: null,
+    ws: null,
+    reconnectDelay: 1000,
+    reconnectTimer: null,
+    pingTimer: null,
+    history: [],
+    selectedId: null,
+    pendingTapCopyId: null,
+    devices: [],
+    serverInfo: null,
+    settings: {
+      is_windows: false,
+      pc_watch_enabled: true,
+      pc_auto_copy_from_remote: true,
+    },
+    localAutoCopy: localStorage.getItem("copypy_auto_copy") !== "false",
+    deviceName: localStorage.getItem("copypy_device_name") || detected.defaultName,
+    // Pre-decoded image Blobs keyed by item.id so Safari clipboard.write() runs synchronously inside tap handler
+    blobCache: new Map(),
+  };
+
+  // --- DOM Elements ---
+  const el = {
+    statusPill: document.getElementById("statusPill"),
+    statusText: document.getElementById("statusText"),
+    insecureBanner: document.getElementById("insecureBanner"),
+    heroCard: document.getElementById("heroCard"),
+    heroMeta: document.getElementById("heroMeta"),
+    heroBody: document.getElementById("heroBody"),
+    heroCopyBtn: document.getElementById("heroCopyBtn"),
+    heroOpenBtn: document.getElementById("heroOpenBtn"),
+    heroShareBtn: document.getElementById("heroShareBtn"),
+    heroDownloadBtn: document.getElementById("heroDownloadBtn"),
+    pushPcBtn: document.getElementById("pushPcBtn"),
+    copyStateBadge: document.getElementById("copyStateBadge"),
+    tapToCopyBar: document.getElementById("tapToCopyBar"),
+    deviceNameTag: document.getElementById("deviceNameTag"),
+    pasteAndSendBtn: document.getElementById("pasteAndSendBtn"),
+    imageInput: document.getElementById("imageInput"),
+    textInput: document.getElementById("textInput"),
+    sendTextBtn: document.getElementById("sendTextBtn"),
+    historyCount: document.getElementById("historyCount"),
+    historyList: document.getElementById("historyList"),
+    clearHistoryBtn: document.getElementById("clearHistoryBtn"),
+    dropOverlay: document.getElementById("dropOverlay"),
+    toast: document.getElementById("toast"),
+    // Modals
+    pinModal: document.getElementById("pinModal"),
+    pinForm: document.getElementById("pinForm"),
+    pinInput: document.getElementById("pinInput"),
+    pinError: document.getElementById("pinError"),
+    connectBtn: document.getElementById("connectBtn"),
+    connectModal: document.getElementById("connectModal"),
+    ipadUrlText: document.getElementById("ipadUrlText"),
+    copyIpadUrlBtn: document.getElementById("copyIpadUrlBtn"),
+    shortcutUrlText: document.getElementById("shortcutUrlText"),
+    copyShortcutUrlBtn: document.getElementById("copyShortcutUrlBtn"),
+    pushShortcutUrlText: document.getElementById("pushShortcutUrlText"),
+    copyPushShortcutUrlBtn: document.getElementById("copyPushShortcutUrlBtn"),
+    modalPinText: document.getElementById("modalPinText"),
+    certSetupBox: document.getElementById("certSetupBox"),
+    certLink: document.getElementById("certLink"),
+    connectedCount: document.getElementById("connectedCount"),
+    devicesList: document.getElementById("devicesList"),
+    settingsBtn: document.getElementById("settingsBtn"),
+    settingsModal: document.getElementById("settingsModal"),
+    localAutoCopyToggle: document.getElementById("localAutoCopyToggle"),
+    pcWatchRow: document.getElementById("pcWatchRow"),
+    pcRemoteCopyRow: document.getElementById("pcRemoteCopyRow"),
+    pcWatchToggle: document.getElementById("pcWatchToggle"),
+    pcAutoCopyToggle: document.getElementById("pcAutoCopyToggle"),
+    deviceNameInput: document.getElementById("deviceNameInput"),
+    saveDeviceNameBtn: document.getElementById("saveDeviceNameBtn"),
+  };
+
+  // --- Utilities ---
+  let toastTimer = null;
+  function showToast(msg) {
+    el.toast.textContent = msg;
+    el.toast.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.toast.classList.add("hidden"), 2600);
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatTime(ts) {
+    try {
+      return new Date(ts).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+    } catch {
+      return "";
+    }
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const [header, b64] = dataUrl.split(",");
+    const mimeMatch = header.match(/data:([^;]+)/);
+    const mime = mimeMatch ? mimeMatch[1] : "image/png";
+    const binary = atob(b64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+
+  function ensureBlobCached(item) {
+    if ((item.kind === "image" || item.kind === "pdf" || item.kind === "file") && !state.blobCache.has(item.id)) {
+      try {
+        state.blobCache.set(item.id, dataUrlToBlob(item.content));
+      } catch (e) {
+        console.warn("Failed to decode blob", e);
+      }
+    }
+  }
+
+  function clipFileUrl(item, download = false) {
+    const params = new URLSearchParams({ pin: state.pin || "" });
+    if (download) params.set("download", "true");
+    return `/api/clip/${encodeURIComponent(item.id)}?${params.toString()}`;
+  }
+
+  async function shareFileItem(item) {
+    if (!item || (item.kind !== "pdf" && item.kind !== "file")) return;
+    ensureBlobCached(item);
+    const blob = state.blobCache.get(item.id);
+    const filename = item.filename || (item.kind === "pdf" ? `copypy-${item.id}.pdf` : `copypy-${item.id}.bin`);
+    const mime = item.mime_type || (item.kind === "pdf" ? "application/pdf" : "application/octet-stream");
+    if (blob && navigator.share && navigator.canShare) {
+      try {
+        const file = new File([blob], filename, { type: mime });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: filename });
+          return;
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+      }
+    }
+    window.open(clipFileUrl(item, item.kind !== "pdf"), "_blank", "noopener");
+  }
+
+  // --- Clipboard Write (iPadOS Safari + Desktop Compatible) ---
+  function fallbackCopyText(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  /**
+   * Copy an item to the local device clipboard.
+   * Calls navigator.clipboard synchronously (no awaits beforehand) so iPadOS Safari
+   * honors the user gesture when invoked from a tap/click event.
+   */
+  function copyItemToClipboard(item, { silent = false } = {}) {
+    if (!item) return Promise.resolve(false);
+
+    if (item.kind === "text") {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard
+          .writeText(item.content)
+          .then(() => {
+            onCopySuccess(item, silent);
+            return true;
+          })
+          .catch(() => {
+            if (!silent && fallbackCopyText(item.content)) {
+              onCopySuccess(item, false);
+              return true;
+            }
+            return false;
+          });
+      }
+      if (!silent && fallbackCopyText(item.content)) {
+        onCopySuccess(item, false);
+        return Promise.resolve(true);
+      }
+      return Promise.resolve(false);
+    }
+
+    if (item.kind === "image") {
+      ensureBlobCached(item);
+      const blob = state.blobCache.get(item.id);
+      if (blob && navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined") {
+        try {
+          const clipItem = new ClipboardItem({ "image/png": blob });
+          return navigator.clipboard
+            .write([clipItem])
+            .then(() => {
+              onCopySuccess(item, silent);
+              return true;
+            })
+            .catch(() => false);
+        } catch {
+          return Promise.resolve(false);
+        }
+      }
+      return Promise.resolve(false);
+    }
+
+    return Promise.resolve(false);
+  }
+
+  function onCopySuccess(item, wasAuto) {
+    if (state.pendingTapCopyId === item.id) {
+      state.pendingTapCopyId = null;
+    }
+    el.heroCard.classList.remove("needs-tap");
+    el.tapToCopyBar.classList.add("hidden");
+    el.heroCard.classList.add("copied-flash");
+    setTimeout(() => el.heroCard.classList.remove("copied-flash"), 900);
+
+    el.copyStateBadge.textContent = wasAuto ? "✓ Auto-copied" : "✓ Copied";
+    el.copyStateBadge.className = "badge success";
+    el.copyStateBadge.classList.remove("hidden");
+
+    showToast(wasAuto ? "Auto-copied to clipboard!" : "Copied to clipboard!");
+  }
+
+  function markNeedsTapToCopy(item) {
+    state.pendingTapCopyId = item.id;
+    el.heroCard.classList.add("needs-tap");
+    el.tapToCopyBar.classList.remove("hidden");
+    el.copyStateBadge.textContent = "Tap to copy";
+    el.copyStateBadge.className = "badge pending";
+    el.copyStateBadge.classList.remove("hidden");
+  }
+
+  // --- Rendering ---
+  function getSelectedItem() {
+    if (!state.history.length) return null;
+    if (state.selectedId) {
+      const found = state.history.find((i) => i.id === state.selectedId);
+      if (found) return found;
+    }
+    return state.history[0];
+  }
+
+  function renderHero() {
+    const item = getSelectedItem();
+    if (!item) {
+      el.heroMeta.textContent = "Waiting for something to be copied…";
+      el.heroBody.className = "hero-body empty-state";
+      el.heroBody.innerHTML = `
+        <div class="empty-illustration">📋</div>
+        <p class="empty-title">Ready to sync</p>
+        <p class="empty-sub">
+          Copy text, a screenshot (<code>Win+Shift+S</code>), or a PDF file on your PC and it will appear here instantly.
+        </p>
+      `;
+      el.heroCopyBtn.disabled = true;
+      el.heroCopyBtn.classList.remove("hidden");
+      el.heroOpenBtn.classList.add("hidden");
+      el.heroShareBtn.classList.add("hidden");
+      el.heroDownloadBtn.classList.add("hidden");
+      el.copyStateBadge.classList.add("hidden");
+      el.tapToCopyBar.classList.add("hidden");
+      el.heroCard.classList.remove("needs-tap");
+      return;
+    }
+
+    const details = [item.source, formatTime(item.timestamp)];
+    if (item.kind === "image" && item.width && item.height) {
+      details.push(`${item.width}×${item.height}`);
+    }
+    if ((item.kind === "pdf" || item.kind === "file") && item.filename) {
+      details.push(item.filename);
+    }
+    if (item.size_bytes) {
+      details.push(formatBytes(item.size_bytes));
+    }
+    el.heroMeta.textContent = details.join(" · ");
+
+    el.heroBody.className = "hero-body";
+    el.heroBody.innerHTML = "";
+
+    if (item.kind === "text") {
+      const pre = document.createElement("pre");
+      pre.className = "hero-text";
+      pre.textContent = item.content;
+      el.heroBody.appendChild(pre);
+      el.heroCopyBtn.classList.remove("hidden");
+      el.heroCopyBtn.disabled = false;
+      el.heroOpenBtn.classList.add("hidden");
+      el.heroShareBtn.classList.add("hidden");
+      el.heroDownloadBtn.classList.add("hidden");
+    } else if (item.kind === "pdf") {
+      const wrap = document.createElement("div");
+      wrap.className = "hero-pdf-card";
+
+      const icon = document.createElement("div");
+      icon.className = "hero-pdf-icon";
+      icon.textContent = "📄";
+
+      const name = document.createElement("div");
+      name.className = "hero-pdf-name";
+      name.textContent = item.filename || "document.pdf";
+
+      const sub = document.createElement("div");
+      sub.className = "hero-pdf-sub";
+      sub.textContent = `PDF Document${item.size_bytes ? " · " + formatBytes(item.size_bytes) : ""}`;
+
+      wrap.appendChild(icon);
+      wrap.appendChild(name);
+      wrap.appendChild(sub);
+
+      // Show embedded PDF preview on desktop browsers (iPad standalone PWAs handle PDFs better via Open/Share)
+      if (detected.platform !== "ipad" && detected.platform !== "iphone") {
+        const iframe = document.createElement("iframe");
+        iframe.className = "hero-pdf-frame";
+        iframe.src = clipFileUrl(item, false);
+        iframe.title = item.filename || "PDF preview";
+        wrap.appendChild(iframe);
+      }
+
+      el.heroBody.appendChild(wrap);
+
+      el.heroCopyBtn.classList.add("hidden");
+      el.heroOpenBtn.href = clipFileUrl(item, false);
+      el.heroOpenBtn.textContent = "📄 Open PDF";
+      el.heroOpenBtn.classList.remove("hidden");
+      el.heroShareBtn.textContent = "📤 Share PDF";
+      el.heroShareBtn.classList.remove("hidden");
+      el.heroDownloadBtn.href = clipFileUrl(item, true);
+      el.heroDownloadBtn.download = item.filename || `copypy-${item.id}.pdf`;
+      el.heroDownloadBtn.textContent = "⬇️ Save PDF";
+      el.heroDownloadBtn.classList.remove("hidden");
+    } else if (item.kind === "file") {
+      const wrap = document.createElement("div");
+      wrap.className = "hero-pdf-card";
+
+      const icon = document.createElement("div");
+      icon.className = "hero-pdf-icon";
+      icon.textContent = "📎";
+
+      const name = document.createElement("div");
+      name.className = "hero-pdf-name";
+      name.textContent = item.filename || "file";
+
+      const sub = document.createElement("div");
+      sub.className = "hero-pdf-sub";
+      sub.textContent = `${item.mime_type || "File"}${item.size_bytes ? " · " + formatBytes(item.size_bytes) : ""}`;
+
+      wrap.appendChild(icon);
+      wrap.appendChild(name);
+      wrap.appendChild(sub);
+      el.heroBody.appendChild(wrap);
+
+      el.heroCopyBtn.classList.add("hidden");
+      el.heroOpenBtn.classList.add("hidden");
+      el.heroShareBtn.textContent = "📤 Share File";
+      el.heroShareBtn.classList.remove("hidden");
+      el.heroDownloadBtn.href = clipFileUrl(item, true);
+      el.heroDownloadBtn.download = item.filename || `copypy-${item.id}.bin`;
+      el.heroDownloadBtn.textContent = "⬇️ Save File";
+      el.heroDownloadBtn.classList.remove("hidden");
+    } else {
+      const wrap = document.createElement("div");
+      wrap.className = "hero-image-wrap";
+      const img = document.createElement("img");
+      img.className = "hero-image";
+      img.src = item.content;
+      img.alt = "Synced clipboard image";
+      wrap.appendChild(img);
+      el.heroBody.appendChild(wrap);
+
+      el.heroCopyBtn.classList.remove("hidden");
+      el.heroCopyBtn.disabled = false;
+      el.heroOpenBtn.classList.add("hidden");
+      el.heroShareBtn.classList.add("hidden");
+      el.heroDownloadBtn.href = clipFileUrl(item, true);
+      el.heroDownloadBtn.download = item.filename || `copypy-${item.id}.png`;
+      el.heroDownloadBtn.textContent = "⬇️ Save Image";
+      el.heroDownloadBtn.classList.remove("hidden");
+    }
+
+    if (state.pendingTapCopyId === item.id) {
+      el.heroCard.classList.add("needs-tap");
+      el.tapToCopyBar.classList.remove("hidden");
+    } else {
+      el.heroCard.classList.remove("needs-tap");
+      el.tapToCopyBar.classList.add("hidden");
+    }
+  }
+
+  function renderHistory() {
+    el.historyCount.textContent = String(state.history.length);
+    if (!state.history.length) {
+      el.historyList.innerHTML = `<div class="history-empty">No clips yet.</div>`;
+      return;
+    }
+
+    const activeItem = getSelectedItem();
+    el.historyList.innerHTML = "";
+
+    for (const item of state.history) {
+      const row = document.createElement("div");
+      row.className = "history-item" + (activeItem && activeItem.id === item.id ? " active" : "");
+
+      if (item.kind === "image") {
+        const img = document.createElement("img");
+        img.className = "history-thumb";
+        img.src = item.content;
+        img.alt = "Image thumbnail";
+        row.appendChild(img);
+      } else {
+        const icon = document.createElement("div");
+        icon.className = "history-icon";
+        icon.textContent = item.kind === "pdf" ? "📄" : item.kind === "file" ? "📎" : "📝";
+        row.appendChild(icon);
+      }
+
+      const info = document.createElement("div");
+      info.className = "history-info";
+
+      const preview = document.createElement("div");
+      preview.className = "history-preview";
+      preview.textContent =
+        item.kind === "text"
+          ? item.content.replace(/\s+/g, " ").trim().slice(0, 120)
+          : item.kind === "pdf" || item.kind === "file"
+          ? item.filename || "file"
+          : `Image (${item.width || "?"}×${item.height || "?"})`;
+
+      const sub = document.createElement("div");
+      sub.className = "history-sub";
+      sub.textContent = `${item.source} · ${formatTime(item.timestamp)}`;
+
+      info.appendChild(preview);
+      info.appendChild(sub);
+      row.appendChild(info);
+
+      const actionBtn = document.createElement("button");
+      actionBtn.className = "btn btn-secondary btn-sm";
+      actionBtn.textContent = item.kind === "pdf" || item.kind === "file" ? "Open" : "Copy";
+      actionBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.selectedId = item.id;
+        renderHero();
+        renderHistory();
+        if (item.kind === "pdf" || item.kind === "file") {
+          shareFileItem(item);
+        } else {
+          copyItemToClipboard(item).then((ok) => {
+            if (!ok) showToast("Could not copy — check HTTPS/permissions");
+          });
+        }
+      });
+      row.appendChild(actionBtn);
+
+      row.addEventListener("click", () => {
+        state.selectedId = item.id;
+        renderHero();
+        renderHistory();
+      });
+
+      el.historyList.appendChild(row);
+    }
+  }
+
+  function renderDevices() {
+    const count = state.devices.length;
+    el.connectedCount.textContent = String(count);
+    el.devicesList.innerHTML = "";
+    if (!count) {
+      el.devicesList.innerHTML = `<span class="meta-line">No devices connected</span>`;
+    } else {
+      for (const dev of state.devices) {
+        const chip = document.createElement("span");
+        chip.className = "device-chip";
+        const isMe = dev.id === state.clientId;
+        chip.textContent = `${dev.name}${isMe ? " (This device)" : ""}`;
+        el.devicesList.appendChild(chip);
+      }
+    }
+
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      el.statusText.textContent = `Connected · ${count} device${count === 1 ? "" : "s"}`;
+    }
+  }
+
+  function renderSettings() {
+    el.localAutoCopyToggle.checked = state.localAutoCopy;
+    el.pcWatchToggle.checked = !!state.settings.pc_watch_enabled;
+    el.pcAutoCopyToggle.checked = !!state.settings.pc_auto_copy_from_remote;
+    el.deviceNameTag.textContent = state.deviceName;
+    el.deviceNameInput.value = state.deviceName;
+
+    const isWin = !!state.settings.is_windows;
+    el.pcWatchRow.classList.toggle("hidden", !isWin);
+    el.pcRemoteCopyRow.classList.toggle("hidden", !isWin);
+    el.pushPcBtn.classList.toggle("hidden", !isWin);
+  }
+
+  function renderServerInfo() {
+    if (!state.serverInfo) return;
+    const { primary_url, pin, cert_url, https } = state.serverInfo;
+    const pairUrl = pin ? `${primary_url}/?pin=${encodeURIComponent(pin)}` : primary_url;
+    const shortcutUrl = pin
+      ? `${primary_url}/api/latest?pin=${encodeURIComponent(pin)}`
+      : `${primary_url}/api/latest`;
+    const pushShortcutUrl = pin
+      ? `${primary_url}/api/push?pin=${encodeURIComponent(pin)}`
+      : `${primary_url}/api/push`;
+    el.ipadUrlText.textContent = pairUrl;
+    if (el.shortcutUrlText) el.shortcutUrlText.textContent = shortcutUrl;
+    if (el.pushShortcutUrlText) el.pushShortcutUrlText.textContent = pushShortcutUrl;
+    el.modalPinText.textContent = pin || "None";
+
+    if (https && cert_url) {
+      el.certSetupBox.classList.remove("hidden");
+      el.certLink.href = cert_url;
+      el.certLink.textContent = cert_url;
+    } else {
+      el.certSetupBox.classList.add("hidden");
+    }
+  }
+
+  // --- Sending Clips ---
+  function sendClip(kind, content, filename = null, mimeType = null) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      showToast("Not connected to server");
+      return;
+    }
+    state.ws.send(
+      JSON.stringify({
+        type: "clip",
+        kind,
+        content,
+        filename,
+        mime_type: mimeType,
+        source: state.deviceName,
+      })
+    );
+    const label =
+      kind === "pdf"
+        ? `Copied & sent PDF: ${filename || "document.pdf"}`
+        : kind === "file"
+        ? `Copied & sent file: ${filename || "file"}`
+        : kind === "image"
+        ? "Copied & sent image!"
+        : "Copied & sent text!";
+    showToast(label);
+  }
+
+  function readAndSendFile(file) {
+    if (!file) return;
+    const isPdf =
+      file.type === "application/pdf" ||
+      (file.name && file.name.toLowerCase().endsWith(".pdf"));
+    const isImage =
+      (file.type && file.type.startsWith("image/")) ||
+      (file.name && /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name));
+    const maxBytes = 25 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      showToast("File is too large (max 25 MB)");
+      return;
+    }
+    const kind = isPdf ? "pdf" : isImage ? "image" : "file";
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        sendClip(kind, reader.result, file.name || null, file.type || null);
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  // --- WebSocket Connection ---
+  function setConnectionStatus(status, label) {
+    el.statusPill.className = `status-pill ${status}`;
+    el.statusText.textContent = label;
+  }
+
+  async function connectWebSocket() {
+    clearTimeout(state.reconnectTimer);
+    clearInterval(state.pingTimer);
+
+    setConnectionStatus("connecting", "Connecting…");
+
+    // Pre-check PIN via HTTP so standalone iPad PWAs (which start with empty localStorage)
+    // immediately prompt for the PIN instead of hitting a failed WS handshake.
+    try {
+      const res = await fetch(`/api/info?pin=${encodeURIComponent(state.pin || "")}`, {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const info = await res.json();
+        if (!info.authorized) {
+          setConnectionStatus("disconnected", "PIN required");
+          el.pinModal.classList.remove("hidden");
+          if (state.pin) {
+            el.pinError.classList.remove("hidden");
+          } else {
+            el.pinError.classList.add("hidden");
+          }
+          el.pinInput.focus();
+          return;
+        }
+      }
+    } catch {
+      // Server temporarily unreachable; fall through to WS / retry
+    }
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const params = new URLSearchParams({
+      pin: state.pin || "",
+      device: state.deviceName,
+      platform: detected.platform,
+    });
+    const wsUrl = `${proto}//${location.host}/ws?${params.toString()}`;
+
+    const ws = new WebSocket(wsUrl);
+    state.ws = ws;
+    let authRejected = false;
+
+    ws.addEventListener("open", () => {
+      state.reconnectDelay = 1000;
+      setConnectionStatus("connected", "Connected");
+      el.pinModal.classList.add("hidden");
+      el.pinError.classList.add("hidden");
+
+      state.pingTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "ping" }));
+        }
+      }, 20000);
+    });
+
+    ws.addEventListener("message", (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (msg.type === "auth_required") {
+        authRejected = true;
+        setConnectionStatus("disconnected", "PIN required");
+        el.pinModal.classList.remove("hidden");
+        if (state.pin) {
+          el.pinError.classList.remove("hidden");
+        }
+        el.pinInput.focus();
+        return;
+      }
+
+      if (msg.type === "init") {
+        state.clientId = msg.client_id;
+        state.history = msg.history || [];
+        state.history.forEach(ensureBlobCached);
+        state.selectedId = state.history[0]?.id || null;
+        state.devices = msg.devices || [];
+        state.settings = msg.settings || state.settings;
+        state.serverInfo = msg.server_info || null;
+
+        renderHero();
+        renderHistory();
+        renderDevices();
+        renderSettings();
+        renderServerInfo();
+      } else if (msg.type === "clip" && msg.item) {
+        const item = msg.item;
+        ensureBlobCached(item);
+        state.history.unshift(item);
+        if (state.history.length > 25) {
+          const removed = state.history.pop();
+          if (removed) state.blobCache.delete(removed.id);
+        }
+        state.selectedId = item.id;
+        el.copyStateBadge.classList.add("hidden");
+
+        const isFromMe = msg.sender_id && msg.sender_id === state.clientId;
+        renderHero();
+        renderHistory();
+
+        if (!isFromMe && (item.kind === "pdf" || item.kind === "file")) {
+          el.copyStateBadge.textContent = item.kind === "pdf" ? "📄 PDF ready" : "📎 File ready";
+          el.copyStateBadge.className = "badge pending";
+          el.copyStateBadge.classList.remove("hidden");
+          showToast(`Received: ${item.filename || "file"}`);
+        } else if (!isFromMe && state.localAutoCopy) {
+          copyItemToClipboard(item, { silent: true }).then((ok) => {
+            if (!ok) {
+              // iPadOS Safari blocks async clipboard writes without a tap -> show 1-tap bar
+              markNeedsTapToCopy(item);
+            }
+          });
+        }
+      } else if (msg.type === "devices") {
+        state.devices = msg.devices || [];
+        renderDevices();
+      } else if (msg.type === "settings" && msg.settings) {
+        state.settings = msg.settings;
+        renderSettings();
+      } else if (msg.type === "server_info" && msg.server_info) {
+        state.serverInfo = msg.server_info;
+        renderServerInfo();
+      } else if (msg.type === "cleared") {
+        state.history = [];
+        state.selectedId = null;
+        state.pendingTapCopyId = null;
+        state.blobCache.clear();
+        renderHero();
+        renderHistory();
+        showToast("History cleared");
+      } else if (msg.type === "error" && msg.message) {
+        showToast(msg.message);
+      }
+    });
+
+    ws.addEventListener("close", (event) => {
+      clearInterval(state.pingTimer);
+      if (authRejected || event.code === 4001) {
+        setConnectionStatus("disconnected", "PIN required");
+        el.pinModal.classList.remove("hidden");
+        if (state.pin) {
+          el.pinError.classList.remove("hidden");
+        }
+        el.pinInput.focus();
+        return;
+      }
+
+      setConnectionStatus("disconnected", "Reconnecting…");
+      state.reconnectTimer = setTimeout(() => {
+        state.reconnectDelay = Math.min(state.reconnectDelay * 1.5, 8000);
+        connectWebSocket();
+      }, state.reconnectDelay);
+    });
+  }
+
+  // --- Event Listeners ---
+  // Tapping anywhere on the screen when a new clip is waiting copies it immediately!
+  document.addEventListener("click", (e) => {
+    if (!state.pendingTapCopyId) return;
+    if (e.target.closest("button, a, input, textarea, label, .modal-backdrop")) return;
+    const item = getSelectedItem();
+    if (!item || state.pendingTapCopyId !== item.id) return;
+    copyItemToClipboard(item).then((ok) => {
+      if (!ok) showToast("Copy failed — ensure HTTPS is active");
+    });
+  });
+
+  el.heroCopyBtn.addEventListener("click", () => {
+    const item = getSelectedItem();
+    if (!item) return;
+    copyItemToClipboard(item).then((ok) => {
+      if (!ok) showToast("Copy failed — ensure HTTPS is active");
+    });
+  });
+
+  el.heroShareBtn.addEventListener("click", () => {
+    const item = getSelectedItem();
+    if (item && (item.kind === "pdf" || item.kind === "file")) shareFileItem(item);
+  });
+
+  el.pushPcBtn.addEventListener("click", async () => {
+    try {
+      const res = await fetch(`/api/push-pc-clipboard?pin=${encodeURIComponent(state.pin)}`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.detail || "PC clipboard is empty");
+      }
+    } catch {
+      showToast("Failed to pull PC clipboard");
+    }
+  });
+
+  el.sendTextBtn.addEventListener("click", () => {
+    const text = el.textInput.value;
+    if (!text.trim()) return;
+    sendClip("text", text);
+    el.textInput.value = "";
+  });
+
+  el.textInput.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      el.sendTextBtn.click();
+    }
+  });
+
+  el.imageInput.addEventListener("change", () => {
+    const file = el.imageInput.files?.[0];
+    if (file) readAndSendFile(file);
+    el.imageInput.value = "";
+  });
+
+  // One-tap Paste & Send (reads both images and text from clipboard)
+  el.pasteAndSendBtn.addEventListener("click", async () => {
+    if (navigator.clipboard && navigator.clipboard.read) {
+      try {
+        const items = await navigator.clipboard.read();
+        for (const clipItem of items) {
+          const imgType = clipItem.types.find((t) => t.startsWith("image/"));
+          if (imgType) {
+            const blob = await clipItem.getType(imgType);
+            readAndSendFile(blob);
+            return;
+          }
+          if (clipItem.types.includes("text/plain")) {
+            const blob = await clipItem.getType("text/plain");
+            const text = await blob.text();
+            if (text) {
+              sendClip("text", text);
+              return;
+            }
+          }
+        }
+        showToast("Clipboard is empty");
+        return;
+      } catch {
+        // Fall through to readText / manual paste prompt
+      }
+    }
+
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          sendClip("text", text);
+          return;
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    el.textInput.focus();
+    showToast("Paste into the box (Ctrl+V / iPad Paste)");
+  });
+
+  // Global paste event (works for images AND text on both PC and iPad)
+  document.addEventListener("paste", (e) => {
+    if (!el.pinModal.classList.contains("hidden")) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+
+    // Check for pasted image or PDF first
+    for (const item of dt.items || []) {
+      if (item.type && (item.type.startsWith("image/") || item.type === "application/pdf")) {
+        e.preventDefault();
+        const file = item.getAsFile();
+        if (file) readAndSendFile(file);
+        return;
+      }
+    }
+
+    // If user pasted text while NOT focused inside an input/textarea, send it directly
+    const tag = (document.activeElement?.tagName || "").toUpperCase();
+    if (tag !== "TEXTAREA" && tag !== "INPUT") {
+      const text = dt.getData("text/plain");
+      if (text) {
+        e.preventDefault();
+        sendClip("text", text);
+      }
+    }
+  });
+
+  // Drag & drop ANY file anywhere on the page to immediately copy & send it
+  let dragDepth = 0;
+
+  function hasDraggedFiles(e) {
+    const types = e.dataTransfer?.types;
+    return types && Array.from(types).includes("Files");
+  }
+
+  window.addEventListener("dragenter", (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    el.dropOverlay?.classList.remove("hidden");
+  });
+
+  window.addEventListener("dragover", (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  });
+
+  window.addEventListener("dragleave", (e) => {
+    if (!hasDraggedFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      el.dropOverlay?.classList.add("hidden");
+    }
+  });
+
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    el.dropOverlay?.classList.add("hidden");
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+    for (const file of files) {
+      readAndSendFile(file);
+    }
+  });
+
+  // Clear history
+  el.clearHistoryBtn.addEventListener("click", async () => {
+    await fetch(`/api/clear?pin=${encodeURIComponent(state.pin)}`, { method: "POST" });
+  });
+
+  // PIN Form
+  el.pinForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const entered = el.pinInput.value.trim();
+    if (!entered) return;
+    state.pin = entered;
+    localStorage.setItem("copypy_pin", entered);
+    connectWebSocket();
+  });
+
+  // Modals
+  el.connectBtn.addEventListener("click", () => el.connectModal.classList.remove("hidden"));
+  el.settingsBtn.addEventListener("click", () => el.settingsModal.classList.remove("hidden"));
+
+  document.querySelectorAll(".close-modal").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.getElementById(btn.dataset.close)?.classList.add("hidden");
+    });
+  });
+
+  [el.connectModal, el.settingsModal].forEach((backdrop) => {
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) backdrop.classList.add("hidden");
+    });
+  });
+
+  el.copyIpadUrlBtn.addEventListener("click", () => {
+    const url = el.ipadUrlText.textContent;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(() => showToast("iPad URL copied!"));
+    } else if (fallbackCopyText(url)) {
+      showToast("iPad URL copied!");
+    }
+  });
+
+  if (el.copyShortcutUrlBtn) {
+    el.copyShortcutUrlBtn.addEventListener("click", () => {
+      const url = el.shortcutUrlText.textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(() => showToast("PC → iPad Shortcut URL copied!"));
+      } else if (fallbackCopyText(url)) {
+        showToast("PC → iPad Shortcut URL copied!");
+      }
+    });
+  }
+
+  if (el.copyPushShortcutUrlBtn) {
+    el.copyPushShortcutUrlBtn.addEventListener("click", () => {
+      const url = el.pushShortcutUrlText.textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(() => showToast("iPad → PC Shortcut URL copied!"));
+      } else if (fallbackCopyText(url)) {
+        showToast("iPad → PC Shortcut URL copied!");
+      }
+    });
+  }
+
+  // Settings Toggles
+  el.localAutoCopyToggle.addEventListener("change", () => {
+    state.localAutoCopy = el.localAutoCopyToggle.checked;
+    localStorage.setItem("copypy_auto_copy", String(state.localAutoCopy));
+  });
+
+  async function postSettings(patch) {
+    await fetch(`/api/settings?pin=${encodeURIComponent(state.pin)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+  }
+
+  el.pcWatchToggle.addEventListener("change", () => {
+    postSettings({ pc_watch_enabled: el.pcWatchToggle.checked });
+  });
+
+  el.pcAutoCopyToggle.addEventListener("change", () => {
+    postSettings({ pc_auto_copy_from_remote: el.pcAutoCopyToggle.checked });
+  });
+
+  el.saveDeviceNameBtn.addEventListener("click", () => {
+    const name = el.deviceNameInput.value.trim();
+    if (!name) return;
+    state.deviceName = name;
+    localStorage.setItem("copypy_device_name", name);
+    el.deviceNameTag.textContent = name;
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: "rename", name }));
+    }
+    showToast("Device name updated");
+  });
+
+  // Reconnect quickly when iPad wakes from sleep or switches back to the PWA
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (!state.ws || state.ws.readyState === WebSocket.CLOSED) {
+        connectWebSocket();
+      } else if (state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "ping" }));
+      }
+    }
+  });
+
+  // --- Bootstrap ---
+  function init() {
+    if (!window.isSecureContext) {
+      el.insecureBanner.classList.remove("hidden");
+    }
+
+    // Grab ?pin=... from URL if present, save it, and clean the URL bar
+    const urlParams = new URLSearchParams(location.search);
+    const urlPin = urlParams.get("pin");
+    if (urlPin !== null) {
+      state.pin = urlPin.trim();
+      localStorage.setItem("copypy_pin", state.pin);
+      const cleanUrl = location.pathname + location.hash;
+      history.replaceState(null, "", cleanUrl);
+    } else {
+      state.pin = localStorage.getItem("copypy_pin") || "";
+    }
+
+    renderSettings();
+
+    // Register Service Worker for PWA installability
+    if ("serviceWorker" in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register("/sw.js").catch((err) => {
+        console.warn("SW registration failed:", err);
+      });
+    }
+
+    connectWebSocket();
+  }
+
+  init();
+})();

@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Copypy</title>
+  <link rel="icon" type="image/png" href="/static/icons/icon-192.png" />
+  <link rel="stylesheet" href="/static/desktop.css" />
+</head>
+<body>
+  <div class="mini-shell">
+    <!-- Slim Header -->
+    <header class="mini-header">
+      <div class="mini-brand">
+        <img src="/static/icons/icon-192.png" alt="Copypy" class="mini-logo" />
+        <div class="mini-title-wrap">
+          <span class="mini-title">Copypy</span>
+          <span id="statusBadge" class="mini-status connecting">
+            <span class="dot"></span>
+            <span id="statusText">Starting…</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="mini-header-actions">
+        <button id="undockBtn" class="icon-btn hidden" title="Pop out into a movable window">🗗</button>
+        <button id="pinBtn" class="icon-btn" title="Pin window always on top">📌</button>
+        <button id="ipadBtn" class="icon-btn" title="iPad link, PIN & Shortcuts">📱</button>
+        <button id="trayBtn" class="icon-btn" title="Hide to system tray">🗕</button>
+      </div>
+    </header>
+
+    <!-- Collapsible iPad Connect Drawer -->
+    <section id="ipadDrawer" class="drawer hidden">
+      <div id="funnelBanner" class="drawer-row hidden">
+        <span id="funnelStatusLabel" class="drawer-label">🌐 Any Internet</span>
+        <button id="enableFunnelBtn" class="mini-btn primary hidden">Enable Tailscale Funnel (1-click)</button>
+      </div>
+      <div class="drawer-row">
+        <span class="drawer-label"><span id="ipadUrlLabel">iPad URL</span> <strong id="pinChip" class="pin-chip">KEY ----</strong></span>
+        <div class="drawer-copy">
+          <code id="ipadUrlCode">—</code>
+          <button id="copyIpadUrlBtn" class="mini-btn primary">Copy</button>
+        </div>
+      </div>
+      <div class="drawer-row">
+        <span class="drawer-label">PC → iPad Shortcut (GET)</span>
+        <div class="drawer-copy">
+          <code id="getShortcutCode">—</code>
+          <button id="copyGetShortcutBtn" class="mini-btn">Copy</button>
+        </div>
+      </div>
+      <div class="drawer-row">
+        <span class="drawer-label">iPad → PC Shortcut (POST)</span>
+        <div class="drawer-copy">
+          <code id="pushShortcutCode">—</code>
+          <button id="copyPushShortcutBtn" class="mini-btn">Copy</button>
+        </div>
+      </div>
+      <div class="drawer-row" id="certRow">
+        <span class="drawer-label">iPad Cert URL</span>
+        <div class="drawer-copy">
+          <code id="certUrlCode">—</code>
+          <button id="copyCertUrlBtn" class="mini-btn">Copy</button>
+        </div>
+      </div>
+      <div class="drawer-row hub-config-row">
+        <span class="drawer-label">🏠 Homeserver Hub <span id="hubStateLabel" class="hub-state"></span></span>
+        <div class="hub-inputs">
+          <input id="hubUrlInput" type="text" placeholder="https://homeserver.tail....ts.net" autocomplete="off" />
+          <input id="hubPinInput" type="text" placeholder="Key" autocomplete="off" class="hub-pin-input" />
+          <button id="saveHubBtn" class="mini-btn primary">Link</button>
+        </div>
+      </div>
+      <div id="devicesChips" class="devices-chips"></div>
+    </section>
+
+    <!-- Quick Send & Drop Bar -->
+    <section class="quick-bar">
+      <div class="quick-input-row">
+        <input id="textInput" type="text" placeholder="Type, paste, or drop any file here…" autocomplete="off" />
+        <button id="sendBtn" class="mini-btn primary">Send</button>
+      </div>
+      <div class="quick-pills">
+        <button id="pasteBtn" class="pill-btn">⚡ Paste</button>
+        <label class="pill-btn">
+          📎 File
+          <input id="fileInput" type="file" hidden />
+        </label>
+        <button id="pullPcBtn" class="pill-btn" title="Push current Windows clipboard to iPad">💻 Pull PC</button>
+      </div>
+    </section>
+
+    <!-- Latest Synced Clip -->
+    <section class="latest-card">
+      <div class="section-head">
+        <div>
+          <span class="section-label">LATEST</span>
+          <span id="latestMeta" class="section-meta">Waiting for clipboard…</span>
+        </div>
+        <div class="latest-btns">
+          <button id="latestCopyBtn" class="mini-btn primary hidden">Copy</button>
+          <button id="latestOpenBtn" class="mini-btn primary hidden">Open</button>
+          <button id="latestSaveBtn" class="mini-btn hidden">Save</button>
+        </div>
+      </div>
+      <div id="latestBody" class="latest-body empty">
+        <span>Copy anything on PC (<code>Ctrl+C</code> / <code>Win+Shift+S</code>) or drop a file anywhere here.</span>
+      </div>
+    </section>
+
+    <!-- Recent History -->
+    <section class="history-section">
+      <div class="section-head">
+        <span class="section-label">HISTORY (<span id="historyCount">0</span>)</span>
+        <button id="clearBtn" class="text-btn">Clear</button>
+      </div>
+      <div id="historyList" class="history-list">
+        <div class="history-empty">No recent clips</div>
+      </div>
+    </section>
+
+    <!-- Slim Footer Controls -->
+    <footer class="mini-footer">
+      <button id="watchToggleBtn" class="toggle-pill on" title="Automatically watch Windows PC clipboard">
+        <span class="t-dot"></span> PC Watch
+      </button>
+      <button id="remoteCopyToggleBtn" class="toggle-pill on" title="Automatically copy iPad clips to PC clipboard">
+        <span class="t-dot"></span> iPad → PC
+      </button>
+      <button id="folderBtn" class="text-btn" title="Open received files folder">📁 Files</button>
+    </footer>
+  </div>
+
+  <!-- Full-Window Drop Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="drop-box">
+      <div class="drop-icon">📂</div>
+      <div class="drop-title">Drop to Copy &amp; Send</div>
+      <div class="drop-sub">Images, PDFs, or any file</div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/desktop.js"></script>
+</body>
+</html>
