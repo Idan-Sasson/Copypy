@@ -98,14 +98,16 @@ class _MONITORINFO(ctypes.Structure):
 
 
 if IS_WINDOWS:
-    _shell32 = ctypes.windll.shell32
+    # Use private WinDLL instances so setting argtypes/restype NEVER mutates the global
+    # ctypes.windll.user32 singleton (which pywebview relies on with untyped None args!).
+    _shell32 = ctypes.WinDLL("shell32")
     _shell32.Shell_NotifyIconGetRect.argtypes = [
         ctypes.POINTER(_NOTIFYICONIDENTIFIER),
         ctypes.POINTER(wintypes.RECT),
     ]
     _shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
 
-    _user32 = ctypes.windll.user32
+    _user32 = ctypes.WinDLL("user32")
     _user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
     _user32.MonitorFromPoint.restype = wintypes.HMONITOR
     _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
@@ -1598,6 +1600,7 @@ def main() -> None:
         resizable=False,
         hidden=args.minimized,
         frameless=True,
+        easy_drag=False,
         on_top=True,
         focus=False,
         shadow=True,
