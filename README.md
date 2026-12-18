@@ -19,7 +19,7 @@ A fast, compact clipboard sync app for **Windows PCs** and **iPad / iPhone** (PW
 ## Setup on a New Windows PC (Client Mode)
 
 ```powershell
-git clone <YOUR_REPO_URL>
+git clone https://github.com/Idan-Sasson/Copypy
 cd Copypy
 pip install -r requirements.txt
 python desktop_app.py --connect https://<your-homeserver>.ts.net:10000 --pin <YOUR_KEY>
@@ -30,7 +30,7 @@ After connecting once, your hub URL and pairing key are saved in `certs/config.j
 ## Setup on a Linux Homeserver (Central Hub)
 
 ```bash
-git clone <YOUR_REPO_URL>
+git clone https://github.com/Idan-Sasson/Copypy
 cd Copypy
 chmod +x setup_homeserver.sh
 ./setup_homeserver.sh
