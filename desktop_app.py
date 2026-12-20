@@ -275,27 +275,41 @@ def _safe_filename(name: str, fallback: str) -> str:
 
 
 def _extract_clip_bytes(item: Dict[str, Any]) -> Tuple[bytes, str]:
-    """Decode a clip item from state.history into (raw_bytes, default_filename)."""
+    """Decode a clip item from state.history (inline, local disk, or remote hub) into (raw_bytes, default_filename)."""
     kind = item.get("kind", "text")
     content = item.get("content", "")
-    cid = item.get("id", "clip")
+    cid = str(item.get("id", "clip"))
+
     if kind == "text":
         fname = _safe_filename(item.get("filename") or f"copypy-{cid}.txt", f"copypy-{cid}.txt")
         return (content.encode("utf-8"), fname)
 
-    b64_part = content.split(",", 1)[1] if "," in content else content
-    raw = base64.b64decode(b64_part)
     if kind == "pdf":
         fname = _safe_filename(item.get("filename") or f"copypy-{cid}.pdf", f"copypy-{cid}.pdf")
         if not fname.lower().endswith(".pdf"):
             fname += ".pdf"
-        return (raw, fname)
-    if kind == "image":
+    elif kind == "image":
         fname = _safe_filename(item.get("filename") or f"copypy-{cid}.png", f"copypy-{cid}.png")
         if not any(fname.lower().endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")):
             fname += ".png"
-        return (raw, fname)
-    fname = _safe_filename(item.get("filename") or f"copypy-{cid}.bin", f"copypy-{cid}.bin")
+    else:
+        fname = _safe_filename(item.get("filename") or f"copypy-{cid}.bin", f"copypy-{cid}.bin")
+
+    # Disk-backed large file: read from local uploads dir or download from remote homeserver hub
+    if item.get("stored_on_disk") or not content:
+        disk_file = copypy_app._clip_disk_path(cid)
+        if disk_file.is_file():
+            return (disk_file.read_bytes(), fname)
+        if copypy_app.state.remote_hub_url:
+            import urllib.request
+
+            url = f"{copypy_app.state.remote_hub_url}/api/clip/{cid}?{urlencode({'pin': copypy_app.state.pin})}"
+            with urllib.request.urlopen(url, timeout=120) as resp:
+                return (resp.read(), fname)
+        raise FileNotFoundError("Clip file is no longer available")
+
+    b64_part = content.split(",", 1)[1] if "," in content else content
+    raw = base64.b64decode(b64_part)
     return (raw, fname)
 
 
@@ -1660,8 +1674,8 @@ def main() -> None:
                 if not p.is_file():
                     continue
                 try:
-                    data = p.read_bytes()
-                    if len(data) > 25 * 1024 * 1024:
+                    size = p.stat().st_size
+                    if size > copypy_app.MAX_FILE_BYTES:
                         continue
                     suffix = p.suffix.lower()
                     mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
@@ -1671,14 +1685,15 @@ def main() -> None:
                     if not is_pdf and not is_img:
                         params["as_file"] = "true"
                     url = f"http://127.0.0.1:{local_ui_port}/api/push?{urlencode(params)}"
-                    req = urllib.request.Request(
-                        url,
-                        data=data,
-                        headers={"Content-Type": mime},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=15):
-                        pass
+                    with p.open("rb") as fh:
+                        req = urllib.request.Request(
+                            url,
+                            data=fh,
+                            headers={"Content-Type": mime, "Content-Length": str(size)},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=120):
+                            pass
                 except Exception:
                     _log(traceback.format_exc())
 

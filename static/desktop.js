@@ -126,7 +126,9 @@
     }
     if (item.kind === "image") {
       try {
-        const blob = dataUrlToBlob(item.content);
+        const blob = item.content
+          ? dataUrlToBlob(item.content)
+          : await (await fetch(clipFileUrl(item, false))).blob();
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
         showToast("Copied image!");
       } catch {
@@ -258,7 +260,7 @@
       wrap.className = "latest-img-wrap";
       const img = document.createElement("img");
       img.className = "latest-img";
-      img.src = item.content;
+      img.src = item.content || clipFileUrl(item, false);
       img.alt = "Clipboard image";
       img.draggable = false;
       wrap.appendChild(img);
@@ -313,7 +315,7 @@
       if (item.kind === "image") {
         const img = document.createElement("img");
         img.className = "h-thumb";
-        img.src = item.content;
+        img.src = item.content || clipFileUrl(item, false);
         img.draggable = false;
         row.appendChild(img);
       } else {
@@ -472,10 +474,11 @@
     );
   }
 
-  function readAndSendFile(file) {
+  async function readAndSendFile(file) {
     if (!file) return;
-    if (file.size > 25 * 1024 * 1024) {
-      showToast("File too large (max 25 MB)");
+    const maxMb = state.serverInfo?.max_file_mb || 250;
+    if (file.size > maxMb * 1024 * 1024) {
+      showToast(`File too large (max ${maxMb} MB)`);
       return;
     }
     const isPdf =
@@ -484,14 +487,32 @@
     const isImage =
       (file.type && file.type.startsWith("image/")) ||
       (file.name && /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name));
-    const kind = isPdf ? "pdf" : isImage ? "image" : "file";
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        sendClip(kind, reader.result, file.name || null, file.type || null);
+
+    const params = new URLSearchParams({
+      pin: state.pin || "",
+      device: "PC App",
+      filename: file.name || (isPdf ? "document.pdf" : isImage ? "image.png" : "file.bin"),
+    });
+    if (!isPdf && !isImage) {
+      params.set("as_file", "true");
+    }
+
+    showToast(`Sending ${file.name || "file"}…`);
+    try {
+      const res = await fetch(`/api/push?${params.toString()}`, {
+        method: "POST",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || "Send failed");
+        return;
       }
-    };
-    reader.readAsDataURL(file);
+      showToast(`Sent ${file.name || "file"}!`);
+    } catch {
+      showToast("Send failed");
+    }
   }
 
   function connect() {

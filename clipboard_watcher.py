@@ -30,8 +30,8 @@ CF_HDROP = 15
 GMEM_MOVEABLE = 0x0002
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
-MAX_IMAGE_FILE_BYTES = 15 * 1024 * 1024  # 15 MB
-MAX_PDF_FILE_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_IMAGE_FILE_BYTES = int(os.environ.get("COPYPY_MAX_FILE_MB", "250")) * 1024 * 1024
+MAX_PDF_FILE_BYTES = int(os.environ.get("COPYPY_MAX_FILE_MB", "250")) * 1024 * 1024
 RECEIVED_FILES_DIR = Path(tempfile.gettempdir()) / "copypy_received"
 
 IS_WINDOWS = sys.platform == "win32"
@@ -223,29 +223,10 @@ def write_windows_clipboard_image(data_url_or_b64: str) -> Optional[str]:
     return png_hash
 
 
-def write_windows_clipboard_file(data_url_or_b64: str, filename: Optional[str] = None) -> Optional[str]:
-    """
-    Save a received file (PDF or any other file) to a temporary folder and put it on
-    the Windows clipboard as CF_HDROP so the user can Ctrl+V paste it into Explorer or any app.
-    """
-    if not IS_WINDOWS:
+def write_windows_clipboard_file_path(target_path: Path) -> Optional[str]:
+    """Put an existing file on disk onto the Windows clipboard as CF_HDROP (Ctrl+V pasteable)."""
+    if not IS_WINDOWS or not target_path.is_file():
         return None
-
-    if "," in data_url_or_b64:
-        b64_part = data_url_or_b64.split(",", 1)[1]
-    else:
-        b64_part = data_url_or_b64
-
-    file_bytes = base64.b64decode(b64_part)
-    file_hash = hashlib.sha256(file_bytes).hexdigest()
-
-    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (filename or "file.bin").strip())
-    if not safe_name:
-        safe_name = "file.bin"
-
-    RECEIVED_FILES_DIR.mkdir(parents=True, exist_ok=True)
-    target_path = RECEIVED_FILES_DIR / safe_name
-    target_path.write_bytes(file_bytes)
 
     # DROPFILES struct (20 bytes): pFiles=20, pt=(0,0), fNC=0, fWide=1
     dropfiles_header = struct.pack("<IiiII", 20, 0, 0, 0, 1)
@@ -274,6 +255,35 @@ def write_windows_clipboard_file(data_url_or_b64: str, filename: Optional[str] =
     finally:
         user32.CloseClipboard()
 
+    return hashlib.sha256(str(target_path.resolve()).encode("utf-8")).hexdigest()
+
+
+def write_windows_clipboard_file(data_url_or_b64: str, filename: Optional[str] = None) -> Optional[str]:
+    """
+    Save a received file (PDF or any other file) to a temporary folder and put it on
+    the Windows clipboard as CF_HDROP so the user can Ctrl+V paste it into Explorer or any app.
+    """
+    if not IS_WINDOWS:
+        return None
+
+    if "," in data_url_or_b64:
+        b64_part = data_url_or_b64.split(",", 1)[1]
+    else:
+        b64_part = data_url_or_b64
+
+    file_bytes = base64.b64decode(b64_part)
+    file_hash = hashlib.sha256(file_bytes).hexdigest()
+
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (filename or "file.bin").strip())
+    if not safe_name:
+        safe_name = "file.bin"
+
+    RECEIVED_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = RECEIVED_FILES_DIR / safe_name
+    target_path.write_bytes(file_bytes)
+
+    if write_windows_clipboard_file_path(target_path) is None:
+        return None
     return file_hash
 
 

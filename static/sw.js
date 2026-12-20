@@ -1,4 +1,4 @@
-const CACHE_NAME = "copypy-shell-v7";
+const CACHE_NAME = "copypy-shell-v8";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",

@@ -137,13 +137,21 @@
   }
 
   function ensureBlobCached(item) {
-    if ((item.kind === "image" || item.kind === "pdf" || item.kind === "file") && !state.blobCache.has(item.id)) {
+    if (
+      item.content &&
+      (item.kind === "image" || item.kind === "pdf" || item.kind === "file") &&
+      !state.blobCache.has(item.id)
+    ) {
       try {
         state.blobCache.set(item.id, dataUrlToBlob(item.content));
       } catch (e) {
         console.warn("Failed to decode blob", e);
       }
     }
+  }
+
+  function itemImageSrc(item) {
+    return item.content || clipFileUrl(item, false);
   }
 
   function clipFileUrl(item, download = false) {
@@ -404,7 +412,7 @@
       wrap.className = "hero-image-wrap";
       const img = document.createElement("img");
       img.className = "hero-image";
-      img.src = item.content;
+      img.src = itemImageSrc(item);
       img.alt = "Synced clipboard image";
       wrap.appendChild(img);
       el.heroBody.appendChild(wrap);
@@ -445,7 +453,7 @@
       if (item.kind === "image") {
         const img = document.createElement("img");
         img.className = "history-thumb";
-        img.src = item.content;
+        img.src = itemImageSrc(item);
         img.alt = "Image thumbnail";
         row.appendChild(img);
       } else {
@@ -588,27 +596,45 @@
     showToast(label);
   }
 
-  function readAndSendFile(file) {
+  async function readAndSendFile(file) {
     if (!file) return;
+    const maxMb = state.serverInfo?.max_file_mb || 250;
+    if (file.size > maxMb * 1024 * 1024) {
+      showToast(`File is too large (max ${maxMb} MB)`);
+      return;
+    }
     const isPdf =
       file.type === "application/pdf" ||
       (file.name && file.name.toLowerCase().endsWith(".pdf"));
     const isImage =
       (file.type && file.type.startsWith("image/")) ||
       (file.name && /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name));
-    const maxBytes = 25 * 1024 * 1024;
-    if (file.size > maxBytes) {
-      showToast("File is too large (max 25 MB)");
-      return;
+
+    const params = new URLSearchParams({
+      pin: state.pin || "",
+      device: state.deviceName,
+      filename: file.name || (isPdf ? "document.pdf" : isImage ? "image.png" : "file.bin"),
+    });
+    if (!isPdf && !isImage) {
+      params.set("as_file", "true");
     }
-    const kind = isPdf ? "pdf" : isImage ? "image" : "file";
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        sendClip(kind, reader.result, file.name || null, file.type || null);
+
+    showToast(`Uploading ${file.name || "file"}…`);
+    try {
+      const res = await fetch(`/api/push?${params.toString()}`, {
+        method: "POST",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || "Upload failed");
+        return;
       }
-    };
-    reader.readAsDataURL(file);
+      showToast(`Sent ${file.name || "file"}!`);
+    } catch {
+      showToast("Upload failed — check connection");
+    }
   }
 
   // --- WebSocket Connection ---

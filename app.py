@@ -11,8 +11,11 @@ import asyncio
 import base64
 import io
 import json
+import os
 import secrets
+import shutil
 import socket
+import tempfile
 import threading
 import time
 import uuid
@@ -21,11 +24,11 @@ from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
@@ -43,6 +46,7 @@ from clipboard_watcher import (
     ClipboardWatcher,
     read_windows_clipboard,
     write_windows_clipboard_file,
+    write_windows_clipboard_file_path,
     write_windows_clipboard_image,
     write_windows_clipboard_pdf,
     write_windows_clipboard_text,
@@ -51,8 +55,25 @@ from clipboard_watcher import (
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
 PIN_FILE = CERTS_DIR / "pin.txt"
+UPLOADS_DIR = Path(tempfile.gettempdir()) / "copypy_uploads"
 MAX_HISTORY = 25
-MAX_PAYLOAD_BYTES = 35 * 1024 * 1024  # 35 MB (supports up to ~25 MB PDFs/images)
+MAX_FILE_MB = int(os.environ.get("COPYPY_MAX_FILE_MB", "250"))
+MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024  # Default 250 MB (configurable via COPYPY_MAX_FILE_MB)
+INLINE_THRESHOLD_BYTES = 4 * 1024 * 1024  # Files > 4 MB stored on disk & streamed (zero WS bloat)
+MAX_PAYLOAD_BYTES = 35 * 1024 * 1024  # WebSocket frame cap (large files upload via HTTP POST /api/push)
+
+
+def _clip_disk_path(clip_id: str) -> Path:
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    return UPLOADS_DIR / f"{clip_id}.bin"
+
+
+def _delete_clip_disk_file(item: Dict[str, Any]) -> None:
+    if item.get("stored_on_disk") and item.get("id"):
+        try:
+            _clip_disk_path(str(item["id"])).unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def load_or_create_pin(override: Optional[str] = None, require_strong: bool = False) -> str:
@@ -196,6 +217,7 @@ class ServerState:
             "funnel_enable_url": self.funnel_enable_url,
             "remote_hub_url": self.remote_hub_url,
             "remote_connected": self.remote_connected,
+            "max_file_mb": MAX_FILE_MB,
             "urls": self.all_urls(),
             "cert_url": self.cert_download_url(),
             "https": self.https_enabled or self.funnel_active,
@@ -203,6 +225,17 @@ class ServerState:
             "pin": self.pin,
             "hostname": self.hostname,
         }
+
+    def _append_history(self, item: Dict[str, Any]) -> None:
+        if len(self.history) >= MAX_HISTORY:
+            evicted = self.history.pop()
+            _delete_clip_disk_file(evicted)
+        self.history.appendleft(item)
+
+    def clear_all_history(self) -> None:
+        for item in list(self.history):
+            _delete_clip_disk_file(item)
+        self.history.clear()
 
     async def broadcast(self, message: Dict[str, Any], exclude_id: Optional[str] = None) -> None:
         raw = json.dumps(message)
@@ -227,14 +260,55 @@ class ServerState:
         sender_id: Optional[str] = None,
         filename: Optional[str] = None,
         mime_type: Optional[str] = None,
+        disk_path: Optional[Path] = None,
     ) -> Dict[str, Any]:
+        clip_id = uuid.uuid4().hex[:12]
         width: Optional[int] = None
         height: Optional[int] = None
         size_bytes = len(content.encode("utf-8"))
         clean_filename = (filename or "").strip()[:120] or None
         clean_mime = (mime_type or "").strip()[:100] or None
+        stored_on_disk = False
+        final_disk_path: Optional[Path] = None
 
-        if kind == "image":
+        if disk_path is not None and disk_path.is_file():
+            # Large file already streamed to disk (zero base64 / zero RAM spike!)
+            size_bytes = disk_path.stat().st_size
+            if kind == "pdf":
+                clean_mime = "application/pdf"
+                if not clean_filename:
+                    clean_filename = "document.pdf"
+                elif not clean_filename.lower().endswith(".pdf"):
+                    clean_filename += ".pdf"
+            elif kind == "image":
+                try:
+                    with Image.open(disk_path) as img:
+                        width, height = img.size
+                        # Normalize small/medium images to PNG inline; keep huge images on disk
+                        if size_bytes <= INLINE_THRESHOLD_BYTES:
+                            buf = io.BytesIO()
+                            img.convert("RGBA").save(buf, format="PNG", optimize=True)
+                            png_bytes = buf.getvalue()
+                            size_bytes = len(png_bytes)
+                            content = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+                            clean_mime = "image/png"
+                            disk_path.unlink(missing_ok=True)
+                            disk_path = None
+                        else:
+                            clean_mime = clean_mime or "image/png"
+                except Exception:
+                    clean_mime = clean_mime or "application/octet-stream"
+                    kind = "file"
+            else:
+                clean_mime = clean_mime or "application/octet-stream"
+                clean_filename = clean_filename or "file.bin"
+
+            if disk_path is not None and disk_path.is_file():
+                final_disk_path = _clip_disk_path(clip_id)
+                shutil.move(str(disk_path), str(final_disk_path))
+                stored_on_disk = True
+                content = ""
+        elif kind == "image":
             # Normalize any uploaded image (JPEG/WebP/HEIC-converted) to PNG data URL
             # because Safari's ClipboardItem API works most reliably with image/png.
             if "," in content:
@@ -248,10 +322,16 @@ class ServerState:
                 if "image/png" not in header:
                     buf = io.BytesIO()
                     img.convert("RGBA").save(buf, format="PNG", optimize=True)
-                    png_bytes = buf.getvalue()
-                    size_bytes = len(png_bytes)
-                    content = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+                    raw_bytes = buf.getvalue()
+                    size_bytes = len(raw_bytes)
             clean_mime = "image/png"
+            if size_bytes > INLINE_THRESHOLD_BYTES:
+                final_disk_path = _clip_disk_path(clip_id)
+                final_disk_path.write_bytes(raw_bytes)
+                stored_on_disk = True
+                content = ""
+            else:
+                content = "data:image/png;base64," + base64.b64encode(raw_bytes).decode("ascii")
         elif kind == "pdf":
             if "," in content:
                 _, b64_part = content.split(",", 1)
@@ -259,12 +339,18 @@ class ServerState:
                 b64_part = content
             raw_bytes = base64.b64decode(b64_part)
             size_bytes = len(raw_bytes)
-            content = "data:application/pdf;base64," + base64.b64encode(raw_bytes).decode("ascii")
             if not clean_filename:
                 clean_filename = "document.pdf"
             elif not clean_filename.lower().endswith(".pdf"):
                 clean_filename += ".pdf"
             clean_mime = "application/pdf"
+            if size_bytes > INLINE_THRESHOLD_BYTES:
+                final_disk_path = _clip_disk_path(clip_id)
+                final_disk_path.write_bytes(raw_bytes)
+                stored_on_disk = True
+                content = ""
+            else:
+                content = "data:application/pdf;base64," + base64.b64encode(raw_bytes).decode("ascii")
         elif kind == "file":
             if "," in content:
                 header, b64_part = content.split(",", 1)
@@ -276,12 +362,19 @@ class ServerState:
             size_bytes = len(raw_bytes)
             clean_mime = clean_mime or "application/octet-stream"
             clean_filename = clean_filename or "file.bin"
-            content = f"data:{clean_mime};base64," + base64.b64encode(raw_bytes).decode("ascii")
+            if size_bytes > INLINE_THRESHOLD_BYTES:
+                final_disk_path = _clip_disk_path(clip_id)
+                final_disk_path.write_bytes(raw_bytes)
+                stored_on_disk = True
+                content = ""
+            else:
+                content = f"data:{clean_mime};base64," + base64.b64encode(raw_bytes).decode("ascii")
 
         item: Dict[str, Any] = {
-            "id": uuid.uuid4().hex[:12],
+            "id": clip_id,
             "kind": kind,
             "content": content,
+            "stored_on_disk": stored_on_disk,
             "source": source,
             "filename": clean_filename,
             "mime_type": clean_mime,
@@ -300,38 +393,54 @@ class ServerState:
                 source=source,
                 filename=clean_filename,
                 mime_type=clean_mime,
+                disk_path=final_disk_path,
             )
             if not from_pc_watcher and self.pc_auto_copy_from_remote and IS_WINDOWS:
-                self._write_to_windows_clipboard(kind, content, clean_filename)
+                self._write_to_windows_clipboard(kind, content, clean_filename, final_disk_path)
             if forwarded:
+                if final_disk_path is not None:
+                    final_disk_path.unlink(missing_ok=True)
                 return item
 
-        self.history.appendleft(item)
+        self._append_history(item)
 
         # If clip came from a remote device (or browser drop), copy it to the Windows PC clipboard
         if not from_pc_watcher and self.pc_auto_copy_from_remote and IS_WINDOWS:
-            self._write_to_windows_clipboard(kind, content, clean_filename)
+            self._write_to_windows_clipboard(kind, content, clean_filename, final_disk_path)
 
         await self.broadcast({"type": "clip", "item": item, "sender_id": sender_id})
         return item
 
     def _write_to_windows_clipboard(
-        self, kind: str, content: str, clean_filename: Optional[str] = None
+        self,
+        kind: str,
+        content: str,
+        clean_filename: Optional[str] = None,
+        disk_path: Optional[Path] = None,
     ) -> None:
         if not IS_WINDOWS:
             return
         try:
-            if kind == "text":
+            h = None
+            if disk_path is not None and disk_path.is_file():
+                # Copy disk file into RECEIVED_FILES_DIR with original filename and set CF_HDROP
+                from clipboard_watcher import RECEIVED_FILES_DIR
+                import re as _re
+
+                safe = _re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (clean_filename or "file.bin").strip()) or "file.bin"
+                RECEIVED_FILES_DIR.mkdir(parents=True, exist_ok=True)
+                target = RECEIVED_FILES_DIR / safe
+                shutil.copyfile(disk_path, target)
+                h = write_windows_clipboard_file_path(target)
+            elif kind == "text":
                 h = write_windows_clipboard_text(content)
-            elif kind == "image":
+            elif kind == "image" and content:
                 h = write_windows_clipboard_image(content)
-            elif kind == "pdf":
+            elif kind == "pdf" and content:
                 h = write_windows_clipboard_pdf(content, clean_filename)
-            elif kind == "file":
+            elif kind == "file" and content:
                 h = write_windows_clipboard_file(content, clean_filename)
-            else:
-                h = None
-            if self.watcher is not None:
+            if self.watcher is not None and h:
                 self.watcher.mark_self_write(h)
         except Exception as exc:
             print(f"[Copypy] Failed to write to Windows clipboard: {exc}")
@@ -341,8 +450,8 @@ class ServerState:
         item_id = item.get("id")
         if item_id and any(existing.get("id") == item_id for existing in self.history):
             return
-        self.history.appendleft(item)
-        if not is_from_me and self.pc_auto_copy_from_remote and IS_WINDOWS:
+        self._append_history(item)
+        if not is_from_me and self.pc_auto_copy_from_remote and IS_WINDOWS and item.get("content"):
             self._write_to_windows_clipboard(
                 item.get("kind", "text"),
                 item.get("content", ""),
@@ -534,7 +643,7 @@ async def clear_history(request: Request, pin: Optional[str] = Query(default=Non
     if state.remote_hub_url and state.remote_forward_clear is not None:
         await state.remote_forward_clear()
         return {"ok": True}
-    state.history.clear()
+    state.clear_all_history()
     await state.broadcast({"type": "cleared"})
     return {"ok": True}
 
@@ -557,48 +666,40 @@ def _clip_to_http_response(item: Dict[str, Any], download: bool = False) -> Resp
             headers={"Cache-Control": "no-store"},
         )
 
+    disp = "attachment" if download else "inline"
+    if item["kind"] == "pdf":
+        fallback = f"copypy-{item.get('id', 'doc')}.pdf"
+        media_type = "application/pdf"
+    elif item["kind"] == "file":
+        fallback = f"copypy-{item.get('id', 'file')}.bin"
+        media_type = item.get("mime_type") or "application/octet-stream"
+    else:
+        fallback = f"copypy-{item.get('id', 'img')}.png"
+        media_type = item.get("mime_type") or "image/png"
+
+    fname = item.get("filename") or fallback
+    headers = {
+        "Cache-Control": "no-store",
+        "Content-Disposition": _build_content_disposition(disp, fname, fallback),
+    }
+
+    # Disk-backed large file: stream directly from disk (or redirect to remote hub in client mode)
+    if item.get("stored_on_disk") or not item.get("content"):
+        disk_file = _clip_disk_path(str(item.get("id", "")))
+        if disk_file.is_file():
+            return FileResponse(path=disk_file, media_type=media_type, headers=headers)
+        if state.remote_hub_url and item.get("id"):
+            params = {"pin": state.pin}
+            if download:
+                params["download"] = "true"
+            remote_target = f"{state.remote_hub_url}/api/clip/{item['id']}?{urlencode(params)}"
+            return RedirectResponse(url=remote_target, status_code=302)
+        raise HTTPException(status_code=404, detail="Stored file not found")
+
     content = item["content"]
     b64_part = content.split(",", 1)[1] if "," in content else content
     raw_bytes = base64.b64decode(b64_part)
-
-    if item["kind"] == "pdf":
-        fallback = f"copypy-{item.get('id', 'doc')}.pdf"
-        fname = item.get("filename") or fallback
-        disp = "attachment" if download else "inline"
-        return Response(
-            content=raw_bytes,
-            media_type="application/pdf",
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Disposition": _build_content_disposition(disp, fname, fallback),
-            },
-        )
-
-    if item["kind"] == "file":
-        fallback = f"copypy-{item.get('id', 'file')}.bin"
-        fname = item.get("filename") or fallback
-        mime = item.get("mime_type") or "application/octet-stream"
-        disp = "attachment" if download else "inline"
-        return Response(
-            content=raw_bytes,
-            media_type=mime,
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Disposition": _build_content_disposition(disp, fname, fallback),
-            },
-        )
-
-    fallback = f"copypy-{item.get('id', 'img')}.png"
-    fname = item.get("filename") or fallback
-    disp = "attachment" if download else "inline"
-    return Response(
-        content=raw_bytes,
-        media_type="image/png",
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Disposition": _build_content_disposition(disp, fname, fallback),
-        },
-    )
+    return Response(content=raw_bytes, media_type=media_type, headers=headers)
 
 
 @app.get("/api/latest")
@@ -648,106 +749,139 @@ async def push_from_shortcut(
     as_file: bool = Query(default=False),
 ):
     """
-    Receive raw text, image, or PDF from an Apple Shortcut ('Get Contents of URL',
-    Method: POST, Request Body: File -> Clipboard) and copy it straight to the PC clipboard.
+    Receive raw text, image, PDF, or any file (up to MAX_FILE_MB, default 250 MB)
+    via streaming HTTP POST (used by Apple Shortcuts, PWA drag-drop, and PC clients).
     """
     _require_auth(request, pin)
 
-    raw = await request.body()
-    if not raw:
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = UPLOADS_DIR / f"tmp-{uuid.uuid4().hex[:12]}.bin"
+    total_bytes = 0
+    head = bytearray()
+
+    try:
+        with tmp_path.open("wb") as f:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > MAX_FILE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File too large (max {MAX_FILE_MB} MB)",
+                    )
+                if len(head) < 32:
+                    head.extend(chunk[: 32 - len(head)])
+                f.write(chunk)
+    except HTTPException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    if total_bytes == 0:
+        tmp_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Empty request body")
-    if len(raw) > MAX_PAYLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Payload too large")
 
     content_type = (request.headers.get("content-type") or "").lower()
     clean_device = device.strip()[:40] or "iPad Shortcut"
+    head_bytes = bytes(head)
 
-    # 1. PDF detection (magic bytes or Content-Type)
-    if raw.startswith(b"%PDF-") or "application/pdf" in content_type:
-        data_url = "data:application/pdf;base64," + base64.b64encode(raw).decode("ascii")
-        item = await state.add_and_broadcast_clip(
-            kind="pdf",
-            content=data_url,
-            source=clean_device,
-            from_pc_watcher=False,
-            filename=filename or "ipad-document.pdf",
-        )
-        return {"ok": True, "id": item["id"], "kind": "pdf"}
-
-    # 2. Image detection (Content-Type or Pillow format sniff, including HEIC/HEIF from iPadOS)
-    is_image = "image/" in content_type
-    if not is_image:
-        try:
-            with Image.open(io.BytesIO(raw)) as img:
-                img.verify()
-            is_image = True
-        except Exception:
-            is_image = False
-
-    if is_image:
-        try:
-            with Image.open(io.BytesIO(raw)) as img:
-                buf = io.BytesIO()
-                img.convert("RGBA").save(buf, format="PNG", optimize=True)
-                png_bytes = buf.getvalue()
-        except UnidentifiedImageError:
-            print(
-                f"[Copypy] /api/push could not decode image "
-                f"(content-type={content_type!r}, bytes={len(raw)}, head={raw[:16].hex()})"
+    try:
+        # 1. PDF detection (magic bytes or Content-Type)
+        if head_bytes.startswith(b"%PDF-") or "application/pdf" in content_type or (
+            filename and filename.lower().endswith(".pdf")
+        ):
+            item = await state.add_and_broadcast_clip(
+                kind="pdf",
+                content="",
+                source=clean_device,
+                from_pc_watcher=False,
+                filename=filename or "document.pdf",
+                mime_type="application/pdf",
+                disk_path=tmp_path,
             )
-            raise HTTPException(
-                status_code=415,
-                detail=f"Unsupported image format ({content_type or 'unknown'})",
+            return {"ok": True, "id": item["id"], "kind": "pdf", "size_bytes": item["size_bytes"]}
+
+        # 2. General binary/file upload (explicit as_file or > 4 MB non-image)
+        if as_file:
+            mime = content_type.split(";", 1)[0].strip() or "application/octet-stream"
+            item = await state.add_and_broadcast_clip(
+                kind="file",
+                content="",
+                source=clean_device,
+                from_pc_watcher=False,
+                filename=filename or "file.bin",
+                mime_type=mime,
+                disk_path=tmp_path,
             )
-        data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+            return {"ok": True, "id": item["id"], "kind": "file", "size_bytes": item["size_bytes"]}
+
+        # 3. Image detection (Content-Type or Pillow format sniff, including HEIC/HEIF from iPadOS)
+        is_image = "image/" in content_type
+        if not is_image:
+            try:
+                with Image.open(tmp_path) as img:
+                    img.verify()
+                is_image = True
+            except Exception:
+                is_image = False
+
+        if is_image:
+            item = await state.add_and_broadcast_clip(
+                kind="image",
+                content="",
+                source=clean_device,
+                from_pc_watcher=False,
+                filename=filename,
+                mime_type=content_type.split(";", 1)[0].strip() or "image/png",
+                disk_path=tmp_path,
+            )
+            return {"ok": True, "id": item["id"], "kind": item["kind"], "size_bytes": item["size_bytes"]}
+
+        # 4. Large non-image/non-PDF payload -> store as general file instead of decoding as text
+        if total_bytes > INLINE_THRESHOLD_BYTES:
+            mime = content_type.split(";", 1)[0].strip() or "application/octet-stream"
+            item = await state.add_and_broadcast_clip(
+                kind="file",
+                content="",
+                source=clean_device,
+                from_pc_watcher=False,
+                filename=filename or "file.bin",
+                mime_type=mime,
+                disk_path=tmp_path,
+            )
+            return {"ok": True, "id": item["id"], "kind": "file", "size_bytes": item["size_bytes"]}
+
+        # 5. Small text or JSON body
+        raw = tmp_path.read_bytes()
+        tmp_path.unlink(missing_ok=True)
+        text_value: Optional[str] = None
+        if "application/json" in content_type:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    candidate = parsed.get("text") or parsed.get("content")
+                    if isinstance(candidate, str):
+                        text_value = candidate
+            except Exception:
+                pass
+        if text_value is None:
+            text_value = raw.decode("utf-8", errors="replace")
+        if not text_value:
+            raise HTTPException(status_code=400, detail="No text content found")
+
         item = await state.add_and_broadcast_clip(
-            kind="image",
-            content=data_url,
+            kind="text",
+            content=text_value,
             source=clean_device,
             from_pc_watcher=False,
-            filename=filename,
         )
-        return {"ok": True, "id": item["id"], "kind": "image"}
-
-    # 3. General binary/file upload (e.g. from PC Tray Drop popup)
-    if as_file:
-        mime = content_type.split(";", 1)[0].strip() or "application/octet-stream"
-        data_url = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
-        item = await state.add_and_broadcast_clip(
-            kind="file",
-            content=data_url,
-            source=clean_device,
-            from_pc_watcher=False,
-            filename=filename or "file.bin",
-            mime_type=mime,
-        )
-        return {"ok": True, "id": item["id"], "kind": "file"}
-
-    # 4. JSON body fallback (e.g. {"text": "..."} or {"content": "..."})
-    text_value: Optional[str] = None
-    if "application/json" in content_type:
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-            if isinstance(parsed, dict):
-                candidate = parsed.get("text") or parsed.get("content")
-                if isinstance(candidate, str):
-                    text_value = candidate
-        except Exception:
-            pass
-
-    if text_value is None:
-        text_value = raw.decode("utf-8", errors="replace")
-
-    if not text_value:
-        raise HTTPException(status_code=400, detail="No text content found")
-
-    item = await state.add_and_broadcast_clip(
-        kind="text",
-        content=text_value,
-        source=clean_device,
-        from_pc_watcher=False,
-    )
-    return {"ok": True, "id": item["id"], "kind": "text"}
+        return {"ok": True, "id": item["id"], "kind": "text", "size_bytes": item["size_bytes"]}
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 @app.websocket("/ws")

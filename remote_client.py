@@ -98,7 +98,42 @@ class RemoteHubBridge:
         source: str,
         filename: Optional[str] = None,
         mime_type: Optional[str] = None,
+        disk_path: Optional[Path] = None,
     ) -> bool:
+        # For disk-backed / large files, upload raw binary via HTTP POST /api/push (zero WS bloat!)
+        if disk_path is not None and disk_path.is_file():
+            params: Dict[str, str] = {
+                "pin": self.pin,
+                "device": self.device_name,
+            }
+            if filename:
+                params["filename"] = filename
+            if kind == "file":
+                params["as_file"] = "true"
+            url = f"{self.remote_url}/api/push?{urlencode(params)}"
+            mime = mime_type or ("application/pdf" if kind == "pdf" else "application/octet-stream")
+
+            def _upload_file() -> bool:
+                size = disk_path.stat().st_size
+                with disk_path.open("rb") as fh:
+                    req = urllib.request.Request(
+                        url,
+                        data=fh,
+                        headers={
+                            "Content-Type": mime,
+                            "Content-Length": str(size),
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=120, context=self.ssl_context) as resp:
+                        return 200 <= resp.status < 300
+
+            try:
+                return await asyncio.to_thread(_upload_file)
+            except Exception as exc:
+                print(f"[Copypy] Remote file upload failed: {exc}")
+                return False
+
         ws = self._ws
         if ws is None:
             return False

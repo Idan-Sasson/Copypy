@@ -143,8 +143,8 @@
 
         try {
           for (const file of files) {
-            if (file.size > 25 * 1024 * 1024) {
-              throw new Error("Max 25 MB");
+            if (file.size > 250 * 1024 * 1024) {
+              throw new Error("Max 250 MB");
             }
             const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
             const isImage = (file.type && file.type.startsWith("image/")) || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name);

@@ -1,6 +1,6 @@
 # Copypy — PC ↔ iPad Clipboard Sync
 
-A fast, compact clipboard sync app for **Windows PCs** and **iPad / iPhone** (PWA + Apple Shortcuts) supporting **text, images, PDFs, and any file** (up to 25 MB).
+A fast, compact clipboard sync app for **Windows PCs** and **iPad / iPhone** (PWA + Apple Shortcuts) supporting **text, images, PDFs, and any file** (up to 250 MB by default, configurable via `COPYPY_MAX_FILE_MB`).
 
 ## Features
 
