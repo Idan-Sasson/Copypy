@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import traceback
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
@@ -960,6 +961,8 @@ class DesktopBridge:
                     dlg.FileName = default_name
                     if ext == ".pdf":
                         dlg.Filter = "PDF Document (*.pdf)|*.pdf|All Files (*.*)|*.*"
+                    elif ext == ".zip":
+                        dlg.Filter = "ZIP Archive (*.zip)|*.zip|All Files (*.*)|*.*"
                     elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
                         dlg.Filter = f"Image (*{ext})|*{ext}|All Files (*.*)|*.*"
                     elif ext == ".txt":
@@ -1671,21 +1674,36 @@ def main() -> None:
 
             for path_str in paths:
                 p = Path(path_str)
-                if not p.is_file():
-                    continue
+                temp_zip: Optional[Path] = None
                 try:
-                    size = p.stat().st_size
+                    if p.is_dir():
+                        # Auto-compress dropped folders into <foldername>.zip!
+                        copypy_app.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+                        temp_zip = copypy_app.UPLOADS_DIR / f"dir-{int(time.time() * 1000)}-{_safe_filename(p.name, 'folder')}.zip"
+                        with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                            for child in p.rglob("*"):
+                                if child.is_file():
+                                    zf.write(child, arcname=child.relative_to(p.parent))
+                        upload_path = temp_zip
+                        upload_name = f"{p.name}.zip"
+                    elif p.is_file():
+                        upload_path = p
+                        upload_name = p.name
+                    else:
+                        continue
+
+                    size = upload_path.stat().st_size
                     if size > copypy_app.MAX_FILE_BYTES:
                         continue
-                    suffix = p.suffix.lower()
-                    mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                    suffix = upload_path.suffix.lower()
+                    mime = "application/zip" if suffix == ".zip" else (mimetypes.guess_type(upload_name)[0] or "application/octet-stream")
                     is_pdf = suffix == ".pdf"
                     is_img = suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif"}
-                    params = {"pin": pin_val, "device": "PC Tray", "filename": p.name}
+                    params = {"pin": pin_val, "device": "PC Tray", "filename": upload_name}
                     if not is_pdf and not is_img:
                         params["as_file"] = "true"
                     url = f"http://127.0.0.1:{local_ui_port}/api/push?{urlencode(params)}"
-                    with p.open("rb") as fh:
+                    with upload_path.open("rb") as fh:
                         req = urllib.request.Request(
                             url,
                             data=fh,
@@ -1696,6 +1714,9 @@ def main() -> None:
                             pass
                 except Exception:
                     _log(traceback.format_exc())
+                finally:
+                    if temp_zip is not None:
+                        temp_zip.unlink(missing_ok=True)
 
         threading.Thread(target=_upload, daemon=True).start()
 

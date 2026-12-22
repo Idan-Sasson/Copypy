@@ -271,18 +271,22 @@
       el.latestOpenBtn.classList.remove("hidden");
       el.latestSaveBtn.classList.remove("hidden");
     } else {
+      const isZip =
+        (item.filename && item.filename.toLowerCase().endsWith(".zip")) ||
+        (item.mime_type && item.mime_type.includes("zip"));
       const wrap = document.createElement("div");
       wrap.className = "latest-file";
       const icon = document.createElement("div");
       icon.className = "latest-file-icon";
-      icon.textContent = item.kind === "pdf" ? "📄" : "📎";
+      icon.textContent = item.kind === "pdf" ? "📄" : isZip ? "🗜️" : "📎";
       const info = document.createElement("div");
       const name = document.createElement("div");
       name.className = "latest-file-name";
       name.textContent = item.filename || "file";
       const sub = document.createElement("div");
       sub.className = "latest-file-sub";
-      sub.textContent = `${item.kind === "pdf" ? "PDF" : item.mime_type || "File"} · ${formatBytes(item.size_bytes)}`;
+      const typeLabel = item.kind === "pdf" ? "PDF" : isZip ? "ZIP Archive" : item.mime_type || "File";
+      sub.textContent = `${typeLabel} · ${formatBytes(item.size_bytes)}`;
       info.appendChild(name);
       info.appendChild(sub);
       wrap.appendChild(icon);
@@ -319,9 +323,12 @@
         img.draggable = false;
         row.appendChild(img);
       } else {
+        const isZip =
+          (item.filename && item.filename.toLowerCase().endsWith(".zip")) ||
+          (item.mime_type && item.mime_type.includes("zip"));
         const icon = document.createElement("div");
         icon.className = "h-icon";
-        icon.textContent = item.kind === "pdf" ? "📄" : item.kind === "file" ? "📎" : "📝";
+        icon.textContent = item.kind === "pdf" ? "📄" : isZip ? "🗜️" : item.kind === "file" ? "📎" : "📝";
         row.appendChild(icon);
       }
 

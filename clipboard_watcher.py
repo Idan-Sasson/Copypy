@@ -13,11 +13,13 @@ import hashlib
 import io
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from ctypes import wintypes
 from pathlib import Path
 from typing import Awaitable, Callable, Optional, Tuple
@@ -32,7 +34,28 @@ GMEM_MOVEABLE = 0x0002
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 MAX_IMAGE_FILE_BYTES = int(os.environ.get("COPYPY_MAX_FILE_MB", "250")) * 1024 * 1024
 MAX_PDF_FILE_BYTES = int(os.environ.get("COPYPY_MAX_FILE_MB", "250")) * 1024 * 1024
+MAX_ZIP_FILE_BYTES = int(os.environ.get("COPYPY_MAX_FILE_MB", "250")) * 1024 * 1024
+INLINE_FILE_LIMIT = 4 * 1024 * 1024
 RECEIVED_FILES_DIR = Path(tempfile.gettempdir()) / "copypy_received"
+STAGING_DIR = Path(tempfile.gettempdir()) / "copypy_uploads"
+
+
+def _hash_file_chunks(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stage_file_copy(path: Path) -> Path:
+    STAGING_DIR.mkdir(parents=True, exist_ok=True)
+    staged = STAGING_DIR / f"clip-{uuid.uuid4().hex[:12]}.bin"
+    shutil.copyfile(path, staged)
+    return staged
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -75,19 +98,20 @@ def _open_clipboard_with_retry(retries: int = 8, delay: float = 0.03) -> bool:
     return False
 
 
-def read_windows_clipboard() -> Optional[Tuple[str, str, Optional[str], Optional[str]]]:
+def read_windows_clipboard() -> Optional[Tuple[str, str, Optional[str], Optional[str], Optional[Path]]]:
     """
     Read the current Windows clipboard.
-    Returns (kind, content, content_hash, filename) where:
+    Returns (kind, content, content_hash, filename, disk_path) where:
       - kind == "text": content is the UTF-8 string
-      - kind == "image": content is a base64-encoded PNG data URL ("data:image/png;base64,...")
-      - kind == "pdf": content is a base64-encoded PDF data URL ("data:application/pdf;base64,...")
+      - kind == "image": content is a PNG data URL (or "" with disk_path for >4 MB)
+      - kind == "pdf": content is a PDF data URL (or "" with disk_path for >4 MB)
+      - kind == "file": .zip archive data URL (or "" with disk_path for >4 MB)
     Returns None if empty or unsupported.
     """
     if not IS_WINDOWS:
         return None
 
-    # 1. Try reading an image or a copied file (image / PDF) from Explorer
+    # 1. Try reading an image or a copied file (image / PDF / ZIP) from Explorer
     try:
         grabbed = ImageGrab.grabclipboard()
         if isinstance(grabbed, Image.Image):
@@ -96,23 +120,37 @@ def read_windows_clipboard() -> Optional[Tuple[str, str, Optional[str], Optional
             png_bytes = buf.getvalue()
             h = hashlib.sha256(png_bytes).hexdigest()
             data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
-            return ("image", data_url, h, None)
+            return ("image", data_url, h, None, None)
         elif isinstance(grabbed, list) and len(grabbed) == 1:
             path = Path(grabbed[0])
             suffix = path.suffix.lower()
-            if path.is_file() and suffix in IMAGE_EXTENSIONS and path.stat().st_size <= MAX_IMAGE_FILE_BYTES:
-                with Image.open(path) as img:
-                    buf = io.BytesIO()
-                    img.convert("RGBA").save(buf, format="PNG", optimize=True)
-                    png_bytes = buf.getvalue()
-                h = hashlib.sha256(png_bytes).hexdigest()
-                data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
-                return ("image", data_url, h, path.name)
-            elif path.is_file() and suffix == ".pdf" and path.stat().st_size <= MAX_PDF_FILE_BYTES:
-                pdf_bytes = path.read_bytes()
-                h = hashlib.sha256(pdf_bytes).hexdigest()
-                data_url = "data:application/pdf;base64," + base64.b64encode(pdf_bytes).decode("ascii")
-                return ("pdf", data_url, h, path.name)
+            if path.is_file():
+                fsize = path.stat().st_size
+                if suffix in IMAGE_EXTENSIONS and fsize <= MAX_IMAGE_FILE_BYTES:
+                    if fsize > INLINE_FILE_LIMIT:
+                        h = _hash_file_chunks(path)
+                        return ("image", "", h, path.name, _stage_file_copy(path))
+                    with Image.open(path) as img:
+                        buf = io.BytesIO()
+                        img.convert("RGBA").save(buf, format="PNG", optimize=True)
+                        png_bytes = buf.getvalue()
+                    h = hashlib.sha256(png_bytes).hexdigest()
+                    data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+                    return ("image", data_url, h, path.name, None)
+                elif suffix == ".pdf" and fsize <= MAX_PDF_FILE_BYTES:
+                    h = _hash_file_chunks(path)
+                    if fsize > INLINE_FILE_LIMIT:
+                        return ("pdf", "", h, path.name, _stage_file_copy(path))
+                    pdf_bytes = path.read_bytes()
+                    data_url = "data:application/pdf;base64," + base64.b64encode(pdf_bytes).decode("ascii")
+                    return ("pdf", data_url, h, path.name, None)
+                elif suffix == ".zip" and fsize <= MAX_ZIP_FILE_BYTES:
+                    h = _hash_file_chunks(path)
+                    if fsize > INLINE_FILE_LIMIT:
+                        return ("file", "", h, path.name, _stage_file_copy(path))
+                    zip_bytes = path.read_bytes()
+                    data_url = "data:application/zip;base64," + base64.b64encode(zip_bytes).decode("ascii")
+                    return ("file", data_url, h, path.name, None)
     except Exception:
         pass
 
@@ -141,7 +179,7 @@ def read_windows_clipboard() -> Optional[Tuple[str, str, Optional[str], Optional
         return None
 
     h = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return ("text", text, h, None)
+    return ("text", text, h, None, None)
 
 
 def write_windows_clipboard_text(text: str) -> Optional[str]:
@@ -301,7 +339,7 @@ class ClipboardWatcher:
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
-        on_change: Callable[[str, str, Optional[str]], Awaitable[None]],
+        on_change: Callable[[str, str, Optional[str], Optional[Path]], Awaitable[None]],
         poll_interval: float = 0.25,
     ) -> None:
         self.loop = loop
@@ -357,10 +395,12 @@ class ClipboardWatcher:
             if result is None:
                 continue
 
-            kind, content, content_hash, filename = result
+            kind, content, content_hash, filename, disk_path = result
             with self._lock:
                 if content_hash and content_hash == self._last_hash:
+                    if disk_path is not None:
+                        disk_path.unlink(missing_ok=True)
                     continue
                 self._last_hash = content_hash
 
-            asyncio.run_coroutine_threadsafe(self.on_change(kind, content, filename), self.loop)
+            asyncio.run_coroutine_threadsafe(self.on_change(kind, content, filename, disk_path), self.loop)

@@ -501,13 +501,18 @@ async def lifespan(app: FastAPI):
 
         loop.set_exception_handler(_win_exception_handler)
 
-    async def on_pc_clipboard_change(kind: str, content: str, filename: Optional[str]) -> None:
+    async def on_pc_clipboard_change(
+        kind: str, content: str, filename: Optional[str], disk_path: Optional[Path] = None
+    ) -> None:
+        mime = "application/zip" if (filename and filename.lower().endswith(".zip")) else None
         await state.add_and_broadcast_clip(
             kind=kind,
             content=content,
             source=f"{state.hostname} (PC)",
             from_pc_watcher=True,
             filename=filename,
+            mime_type=mime,
+            disk_path=disk_path,
         )
 
     watcher = ClipboardWatcher(loop=loop, on_change=on_pc_clipboard_change)
@@ -624,15 +629,18 @@ async def push_pc_clipboard(request: Request, pin: Optional[str] = Query(default
     result = read_windows_clipboard()
     if result is None:
         raise HTTPException(status_code=404, detail="PC clipboard is empty or has unsupported content")
-    kind, content, content_hash, filename = result
+    kind, content, content_hash, filename, disk_path = result
     if state.watcher is not None:
         state.watcher.mark_self_write(content_hash)
+    mime = "application/zip" if (filename and filename.lower().endswith(".zip")) else None
     item = await state.add_and_broadcast_clip(
         kind=kind,
         content=content,
         source=f"{state.hostname} (PC)",
         from_pc_watcher=True,
         filename=filename,
+        mime_type=mime,
+        disk_path=disk_path,
     )
     return {"ok": True, "id": item["id"], "kind": item["kind"]}
 
@@ -716,8 +724,20 @@ async def get_latest_clip(request: Request, pin: Optional[str] = Query(default=N
     if item is None and IS_WINDOWS:
         result = read_windows_clipboard()
         if result is not None:
-            kind, content, _, filename = result
-            item = {"id": "live", "kind": kind, "content": content, "filename": filename}
+            kind, content, _, filename, disk_path = result
+            mime = "application/zip" if (filename and filename.lower().endswith(".zip")) else None
+            if disk_path is not None and disk_path.is_file():
+                item = await state.add_and_broadcast_clip(
+                    kind=kind,
+                    content=content,
+                    source=f"{state.hostname} (PC)",
+                    from_pc_watcher=True,
+                    filename=filename,
+                    mime_type=mime,
+                    disk_path=disk_path,
+                )
+            else:
+                item = {"id": "live", "kind": kind, "content": content, "filename": filename, "mime_type": mime}
 
     if item is None:
         raise HTTPException(status_code=404, detail="No clipboard item available yet")
@@ -803,6 +823,27 @@ async def push_from_shortcut(
                 disk_path=tmp_path,
             )
             return {"ok": True, "id": item["id"], "kind": "pdf", "size_bytes": item["size_bytes"]}
+
+        # 1b. ZIP archive detection (PK magic bytes, MIME type, or .zip extension)
+        if (
+            head_bytes.startswith((b"PK\x03\x04", b"PK\x05\x06"))
+            or "application/zip" in content_type
+            or "application/x-zip" in content_type
+            or (filename and filename.lower().endswith(".zip"))
+        ):
+            zip_name = filename or "archive.zip"
+            if not zip_name.lower().endswith(".zip"):
+                zip_name += ".zip"
+            item = await state.add_and_broadcast_clip(
+                kind="file",
+                content="",
+                source=clean_device,
+                from_pc_watcher=False,
+                filename=zip_name,
+                mime_type="application/zip",
+                disk_path=tmp_path,
+            )
+            return {"ok": True, "id": item["id"], "kind": "file", "size_bytes": item["size_bytes"]}
 
         # 2. General binary/file upload (explicit as_file or > 4 MB non-image)
         if as_file:
