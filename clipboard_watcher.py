@@ -30,6 +30,7 @@ CF_DIB = 8
 CF_UNICODETEXT = 13
 CF_HDROP = 15
 GMEM_MOVEABLE = 0x0002
+DROPEFFECT_COPY = 1
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 MAX_IMAGE_FILE_BYTES = int(os.environ.get("COPYPY_MAX_FILE_MB", "250")) * 1024 * 1024
@@ -77,6 +78,9 @@ if IS_WINDOWS:
     user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
     user32.GetClipboardSequenceNumber.argtypes = []
     user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
+    CF_PREFERRED_DROPEFFECT = user32.RegisterClipboardFormatW("Preferred DropEffect")
 
     kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -213,6 +217,50 @@ def write_windows_clipboard_text(text: str) -> Optional[str]:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _alloc_and_set_clipboard(fmt: int, data: bytes) -> bool:
+    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not h_mem:
+        return False
+    ptr = kernel32.GlobalLock(h_mem)
+    if not ptr:
+        kernel32.GlobalFree(h_mem)
+        return False
+    try:
+        ctypes.memmove(ptr, data, len(data))
+    finally:
+        kernel32.GlobalUnlock(h_mem)
+    if not user32.SetClipboardData(fmt, h_mem):
+        kernel32.GlobalFree(h_mem)
+        return False
+    return True
+
+
+def _write_rgb_image_to_clipboard(img: Image.Image) -> Optional[str]:
+    """Write a PIL image to the Windows clipboard as CF_DIB and return the exact post-RGB PNG hash."""
+    rgb_img = img.convert("RGB")
+    # Compute hash on the RGB image (matching what ImageGrab.grabclipboard() reads back from CF_DIB)
+    png_buf = io.BytesIO()
+    rgb_img.save(png_buf, format="PNG", optimize=True)
+    png_hash = hashlib.sha256(png_buf.getvalue()).hexdigest()
+
+    # Windows CF_DIB is BMP minus the 14-byte BITMAPFILEHEADER
+    bmp_buf = io.BytesIO()
+    rgb_img.save(bmp_buf, format="BMP")
+    dib_data = bmp_buf.getvalue()[14:]
+
+    if not _open_clipboard_with_retry():
+        return None
+
+    try:
+        user32.EmptyClipboard()
+        if not _alloc_and_set_clipboard(CF_DIB, dib_data):
+            return None
+    finally:
+        user32.CloseClipboard()
+
+    return png_hash
+
+
 def write_windows_clipboard_image(data_url_or_b64: str) -> Optional[str]:
     """Write an image (data URL or base64 PNG/JPEG) to the Windows clipboard as CF_DIB."""
     if not IS_WINDOWS:
@@ -225,81 +273,97 @@ def write_windows_clipboard_image(data_url_or_b64: str) -> Optional[str]:
 
     raw_bytes = base64.b64decode(b64_part)
     with Image.open(io.BytesIO(raw_bytes)) as img:
-        # Compute hash of normalized PNG so watcher ignores our own write
-        png_buf = io.BytesIO()
-        img.save(png_buf, format="PNG", optimize=True)
-        png_hash = hashlib.sha256(png_buf.getvalue()).hexdigest()
+        return _write_rgb_image_to_clipboard(img)
 
-        # Windows CF_DIB is BMP minus the 14-byte BITMAPFILEHEADER
-        bmp_buf = io.BytesIO()
-        rgb_img = img.convert("RGB")
-        rgb_img.save(bmp_buf, format="BMP")
-        dib_data = bmp_buf.getvalue()[14:]
 
-    if not _open_clipboard_with_retry():
+def write_windows_clipboard_image_file(image_path: Path) -> Optional[str]:
+    """Write an image file on disk to the Windows clipboard as CF_DIB (falling back to CF_HDROP)."""
+    if not IS_WINDOWS or not image_path.is_file():
         return None
+    try:
+        with Image.open(image_path) as img:
+            return _write_rgb_image_to_clipboard(img)
+    except Exception:
+        return write_windows_clipboard_file_path(image_path)
+
+
+def save_received_file_safe(
+    src_path: Optional[Path] = None,
+    raw_bytes: Optional[bytes] = None,
+    filename: Optional[str] = None,
+    fallback: str = "file.bin",
+    clip_id: Optional[str] = None,
+) -> Path:
+    """
+    Save/move a received file into RECEIVED_FILES_DIR with its original filename.
+    If the target filename is currently locked by another Windows app (e.g. an open PDF viewer),
+    automatically falls back to a unique filename so clipboard copying never fails.
+    """
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (filename or fallback).strip()) or fallback
+    RECEIVED_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    target = RECEIVED_FILES_DIR / safe_name
+
+    def _write_to(dest: Path) -> Path:
+        if src_path is not None:
+            shutil.copyfile(src_path, dest)
+        elif raw_bytes is not None:
+            dest.write_bytes(raw_bytes)
+        else:
+            raise ValueError("Either src_path or raw_bytes must be provided")
+        return dest
 
     try:
-        user32.EmptyClipboard()
-        h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib_data))
-        if not h_mem:
-            return None
-        ptr = kernel32.GlobalLock(h_mem)
-        if not ptr:
-            kernel32.GlobalFree(h_mem)
-            return None
-        try:
-            ctypes.memmove(ptr, dib_data, len(dib_data))
-        finally:
-            kernel32.GlobalUnlock(h_mem)
-        if not user32.SetClipboardData(CF_DIB, h_mem):
-            kernel32.GlobalFree(h_mem)
-            return None
-    finally:
-        user32.CloseClipboard()
-
-    return png_hash
+        return _write_to(target)
+    except PermissionError:
+        stem = target.stem or "file"
+        suffix = target.suffix
+        tag = (clip_id or uuid.uuid4().hex)[:6]
+        alt = RECEIVED_FILES_DIR / f"{stem}-{tag}{suffix}"
+        return _write_to(alt)
 
 
 def write_windows_clipboard_file_path(target_path: Path) -> Optional[str]:
-    """Put an existing file on disk onto the Windows clipboard as CF_HDROP (Ctrl+V pasteable)."""
+    """
+    Put an existing file on disk onto the Windows clipboard as CF_HDROP + Preferred DropEffect (Copy)
+    so Ctrl+V pastes the actual file in File Explorer, Chrome, Discord, WhatsApp, etc.
+    """
     if not IS_WINDOWS or not target_path.is_file():
         return None
 
+    resolved = target_path.resolve()
     # DROPFILES struct (20 bytes): pFiles=20, pt=(0,0), fNC=0, fWide=1
     dropfiles_header = struct.pack("<IiiII", 20, 0, 0, 0, 1)
-    file_list = (str(target_path.resolve()) + "\x00\x00").encode("utf-16-le")
+    file_list = (str(resolved) + "\x00\x00").encode("utf-16-le")
     payload = dropfiles_header + file_list
+    drop_effect = struct.pack("<I", DROPEFFECT_COPY)
 
     if not _open_clipboard_with_retry():
         return None
 
     try:
         user32.EmptyClipboard()
-        h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(payload))
-        if not h_mem:
+        if not _alloc_and_set_clipboard(CF_HDROP, payload):
             return None
-        ptr = kernel32.GlobalLock(h_mem)
-        if not ptr:
-            kernel32.GlobalFree(h_mem)
-            return None
-        try:
-            ctypes.memmove(ptr, payload, len(payload))
-        finally:
-            kernel32.GlobalUnlock(h_mem)
-        if not user32.SetClipboardData(CF_HDROP, h_mem):
-            kernel32.GlobalFree(h_mem)
-            return None
+        if CF_PREFERRED_DROPEFFECT:
+            _alloc_and_set_clipboard(CF_PREFERRED_DROPEFFECT, drop_effect)
     finally:
         user32.CloseClipboard()
 
-    return hashlib.sha256(str(target_path.resolve()).encode("utf-8")).hexdigest()
+    # Return content hash (matching read_windows_clipboard) so ClipboardWatcher does not echo it back
+    try:
+        return _hash_file_chunks(resolved)
+    except Exception:
+        return hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()
 
 
-def write_windows_clipboard_file(data_url_or_b64: str, filename: Optional[str] = None) -> Optional[str]:
+def write_windows_clipboard_file(
+    data_url_or_b64: str,
+    filename: Optional[str] = None,
+    clip_id: Optional[str] = None,
+) -> Optional[str]:
     """
     Save a received file (PDF or any other file) to a temporary folder and put it on
-    the Windows clipboard as CF_HDROP so the user can Ctrl+V paste it into Explorer or any app.
+    the Windows clipboard as CF_HDROP so the user can Ctrl+V paste the actual file into Explorer or any app.
     """
     if not IS_WINDOWS:
         return None
@@ -310,27 +374,25 @@ def write_windows_clipboard_file(data_url_or_b64: str, filename: Optional[str] =
         b64_part = data_url_or_b64
 
     file_bytes = base64.b64decode(b64_part)
-    file_hash = hashlib.sha256(file_bytes).hexdigest()
-
-    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (filename or "file.bin").strip())
-    if not safe_name:
-        safe_name = "file.bin"
-
-    RECEIVED_FILES_DIR.mkdir(parents=True, exist_ok=True)
-    target_path = RECEIVED_FILES_DIR / safe_name
-    target_path.write_bytes(file_bytes)
-
-    if write_windows_clipboard_file_path(target_path) is None:
-        return None
-    return file_hash
+    target_path = save_received_file_safe(
+        raw_bytes=file_bytes,
+        filename=filename,
+        fallback="file.bin",
+        clip_id=clip_id,
+    )
+    return write_windows_clipboard_file_path(target_path)
 
 
-def write_windows_clipboard_pdf(data_url_or_b64: str, filename: Optional[str] = None) -> Optional[str]:
+def write_windows_clipboard_pdf(
+    data_url_or_b64: str,
+    filename: Optional[str] = None,
+    clip_id: Optional[str] = None,
+) -> Optional[str]:
     """Alias for writing a PDF file to the Windows clipboard as CF_HDROP."""
     name = filename or "document.pdf"
     if not name.lower().endswith(".pdf"):
         name += ".pdf"
-    return write_windows_clipboard_file(data_url_or_b64, name)
+    return write_windows_clipboard_file(data_url_or_b64, name, clip_id=clip_id)
 
 
 class ClipboardWatcher:

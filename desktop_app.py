@@ -45,7 +45,15 @@ import webview
 
 import app as copypy_app
 from certs import CERTS_DIR, ensure_certificates, get_local_ips
-from clipboard_watcher import IS_WINDOWS, RECEIVED_FILES_DIR
+from clipboard_watcher import (
+    IS_WINDOWS,
+    RECEIVED_FILES_DIR,
+    save_received_file_safe,
+    write_windows_clipboard_file_path,
+    write_windows_clipboard_image,
+    write_windows_clipboard_image_file,
+    write_windows_clipboard_text,
+)
 from remote_client import RemoteHubBridge, load_client_config, save_client_config
 from tunnel import ensure_tailscale_funnel, get_tailscale_status
 
@@ -993,6 +1001,42 @@ class DesktopBridge:
             _log(traceback.format_exc())
             return {"ok": False, "error": str(exc)}
 
+    def copy_clip(self, clip_id: str) -> Dict[str, Any]:
+        """Copy any clip (text, image, PDF, ZIP, or file) natively onto the Windows clipboard."""
+        item = self._find_clip(clip_id)
+        if item is None:
+            return {"ok": False, "error": "Clip not found"}
+        if not IS_WINDOWS:
+            return {"ok": False, "error": "Windows only"}
+        try:
+            kind = item.get("kind", "text")
+            content = item.get("content", "")
+            h = None
+            if kind == "text":
+                h = write_windows_clipboard_text(content)
+            elif kind == "image" and content:
+                h = write_windows_clipboard_image(content)
+            else:
+                raw_bytes, default_name = _extract_clip_bytes(item)
+                out = save_received_file_safe(
+                    raw_bytes=raw_bytes,
+                    filename=default_name,
+                    fallback=default_name,
+                    clip_id=clip_id,
+                )
+                if kind == "image":
+                    h = write_windows_clipboard_image_file(out)
+                else:
+                    h = write_windows_clipboard_file_path(out)
+            if h is None:
+                return {"ok": False, "error": "Clipboard busy"}
+            if copypy_app.state.watcher is not None:
+                copypy_app.state.watcher.mark_self_write(h)
+            return {"ok": True, "kind": kind}
+        except Exception as exc:
+            _log(traceback.format_exc())
+            return {"ok": False, "error": str(exc)}
+
     def open_clip(self, clip_id: str) -> Dict[str, Any]:
         """Save the clip to the received folder and open it in Windows' default app (e.g. PDF viewer)."""
         item = self._find_clip(clip_id)
@@ -1000,9 +1044,12 @@ class DesktopBridge:
             return {"ok": False, "error": "Clip not found"}
         try:
             raw_bytes, default_name = _extract_clip_bytes(item)
-            RECEIVED_FILES_DIR.mkdir(parents=True, exist_ok=True)
-            out = RECEIVED_FILES_DIR / default_name
-            out.write_bytes(raw_bytes)
+            out = save_received_file_safe(
+                raw_bytes=raw_bytes,
+                filename=default_name,
+                fallback=default_name,
+                clip_id=clip_id,
+            )
             if IS_WINDOWS:
                 os.startfile(str(out))  # type: ignore[attr-defined]
             return {"ok": True, "path": str(out)}
@@ -1023,9 +1070,12 @@ class DesktopBridge:
 
         try:
             raw_bytes, default_name = _extract_clip_bytes(item)
-            RECEIVED_FILES_DIR.mkdir(parents=True, exist_ok=True)
-            out = (RECEIVED_FILES_DIR / default_name).resolve()
-            out.write_bytes(raw_bytes)
+            out = save_received_file_safe(
+                raw_bytes=raw_bytes,
+                filename=default_name,
+                fallback=default_name,
+                clip_id=clip_id,
+            ).resolve()
 
             ui_form = None
             if mode == "window" and self._main_window is not None:

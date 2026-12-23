@@ -43,11 +43,14 @@ except ImportError:
 from certs import CA_CERT_PATH, CERTS_DIR, ensure_certificates, get_local_ips
 from clipboard_watcher import (
     IS_WINDOWS,
+    RECEIVED_FILES_DIR,
     ClipboardWatcher,
     read_windows_clipboard,
+    save_received_file_safe,
     write_windows_clipboard_file,
     write_windows_clipboard_file_path,
     write_windows_clipboard_image,
+    write_windows_clipboard_image_file,
     write_windows_clipboard_pdf,
     write_windows_clipboard_text,
 )
@@ -155,6 +158,8 @@ class ServerState:
         self.remote_devices: Optional[List[Dict[str, str]]] = None
         self.remote_forward_clip: Optional[Any] = None
         self.remote_forward_clear: Optional[Any] = None
+        self.remote_ssl_context: Any = None
+        self._remote_copy_seq: int = 0
         self.local_ips: List[str] = get_local_ips()
         self.hostname: str = socket.gethostname()
         self.history: Deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY)
@@ -396,7 +401,7 @@ class ServerState:
                 disk_path=final_disk_path,
             )
             if not from_pc_watcher and self.pc_auto_copy_from_remote and IS_WINDOWS:
-                self._write_to_windows_clipboard(kind, content, clean_filename, final_disk_path)
+                self._write_to_windows_clipboard(kind, content, clean_filename, final_disk_path, clip_id=clip_id)
             if forwarded:
                 if final_disk_path is not None:
                     final_disk_path.unlink(missing_ok=True)
@@ -406,7 +411,7 @@ class ServerState:
 
         # If clip came from a remote device (or browser drop), copy it to the Windows PC clipboard
         if not from_pc_watcher and self.pc_auto_copy_from_remote and IS_WINDOWS:
-            self._write_to_windows_clipboard(kind, content, clean_filename, final_disk_path)
+            self._write_to_windows_clipboard(kind, content, clean_filename, final_disk_path, clip_id=clip_id)
 
         await self.broadcast({"type": "clip", "item": item, "sender_id": sender_id})
         return item
@@ -417,33 +422,86 @@ class ServerState:
         content: str,
         clean_filename: Optional[str] = None,
         disk_path: Optional[Path] = None,
+        clip_id: Optional[str] = None,
     ) -> None:
         if not IS_WINDOWS:
             return
         try:
             h = None
             if disk_path is not None and disk_path.is_file():
-                # Copy disk file into RECEIVED_FILES_DIR with original filename and set CF_HDROP
-                from clipboard_watcher import RECEIVED_FILES_DIR
-                import re as _re
-
-                safe = _re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (clean_filename or "file.bin").strip()) or "file.bin"
-                RECEIVED_FILES_DIR.mkdir(parents=True, exist_ok=True)
-                target = RECEIVED_FILES_DIR / safe
-                shutil.copyfile(disk_path, target)
-                h = write_windows_clipboard_file_path(target)
+                fallback = (
+                    "document.pdf"
+                    if kind == "pdf"
+                    else ("image.png" if kind == "image" else "file.bin")
+                )
+                target = save_received_file_safe(
+                    src_path=disk_path,
+                    filename=clean_filename,
+                    fallback=fallback,
+                    clip_id=clip_id,
+                )
+                if kind == "image":
+                    h = write_windows_clipboard_image_file(target)
+                else:
+                    h = write_windows_clipboard_file_path(target)
             elif kind == "text":
                 h = write_windows_clipboard_text(content)
             elif kind == "image" and content:
                 h = write_windows_clipboard_image(content)
             elif kind == "pdf" and content:
-                h = write_windows_clipboard_pdf(content, clean_filename)
+                h = write_windows_clipboard_pdf(content, clean_filename, clip_id=clip_id)
             elif kind == "file" and content:
-                h = write_windows_clipboard_file(content, clean_filename)
+                h = write_windows_clipboard_file(content, clean_filename, clip_id=clip_id)
             if self.watcher is not None and h:
                 self.watcher.mark_self_write(h)
         except Exception as exc:
             print(f"[Copypy] Failed to write to Windows clipboard: {exc}")
+
+    def _download_and_copy_remote_file(self, item: Dict[str, Any], my_seq: int) -> None:
+        """Stream-download a disk-backed clip from the remote homeserver and put the actual file on the Windows clipboard."""
+        import urllib.request
+
+        clip_id = str(item.get("id") or "")
+        if not clip_id or not self.remote_hub_url:
+            return
+        kind = str(item.get("kind") or "file")
+        filename = item.get("filename")
+        fallback = (
+            "document.pdf"
+            if kind == "pdf"
+            else ("image.png" if kind == "image" else "file.bin")
+        )
+        url = f"{self.remote_hub_url}/api/clip/{clip_id}?{urlencode({'pin': self.pin})}"
+        tmp_part = _clip_disk_path(f"dl-{clip_id}-{uuid.uuid4().hex[:6]}")
+        try:
+            with urllib.request.urlopen(url, timeout=180, context=self.remote_ssl_context) as resp:
+                with tmp_part.open("wb") as out:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+            # Cache locally on disk so Open/Save/Drag/Copy in desktop app are instant too
+            cached_disk = _clip_disk_path(clip_id)
+            try:
+                shutil.move(str(tmp_part), str(cached_disk))
+            except Exception:
+                shutil.copyfile(tmp_part, cached_disk)
+                tmp_part.unlink(missing_ok=True)
+            # Only overwrite the Windows clipboard if no newer clip arrived while downloading
+            if self._remote_copy_seq != my_seq:
+                return
+            self._write_to_windows_clipboard(
+                kind=kind,
+                content="",
+                clean_filename=filename or fallback,
+                disk_path=cached_disk,
+                clip_id=clip_id,
+            )
+        except Exception as exc:
+            print(f"[Copypy] Failed to download & copy remote file {clip_id}: {exc}")
+        finally:
+            tmp_part.unlink(missing_ok=True)
 
     async def apply_remote_clip(self, item: Dict[str, Any], is_from_me: bool = False) -> None:
         """Apply a clip received from the remote homeserver hub onto this PC."""
@@ -451,13 +509,25 @@ class ServerState:
         if item_id and any(existing.get("id") == item_id for existing in self.history):
             return
         self._append_history(item)
-        if not is_from_me and self.pc_auto_copy_from_remote and IS_WINDOWS and item.get("content"):
-            self._write_to_windows_clipboard(
-                item.get("kind", "text"),
-                item.get("content", ""),
-                item.get("filename"),
-            )
+        # Broadcast to local UI immediately so the user sees the clip without waiting for large downloads
         await self.broadcast({"type": "clip", "item": item, "sender_id": None})
+
+        if not is_from_me and self.pc_auto_copy_from_remote and IS_WINDOWS:
+            self._remote_copy_seq += 1
+            my_seq = self._remote_copy_seq
+            if item.get("content"):
+                await asyncio.to_thread(
+                    self._write_to_windows_clipboard,
+                    item.get("kind", "text"),
+                    item.get("content", ""),
+                    item.get("filename"),
+                    None,
+                    item_id,
+                )
+            elif (item.get("stored_on_disk") or item.get("kind") in ("pdf", "file", "image")) and self.remote_hub_url and item_id:
+                asyncio.create_task(
+                    asyncio.to_thread(self._download_and_copy_remote_file, dict(item), my_seq)
+                )
 
 
 state = ServerState()
@@ -767,6 +837,7 @@ async def push_from_shortcut(
     device: str = Query(default="iPad Shortcut"),
     filename: Optional[str] = Query(default=None),
     as_file: bool = Query(default=False),
+    sender_id: Optional[str] = Query(default=None),
 ):
     """
     Receive raw text, image, PDF, or any file (up to MAX_FILE_MB, default 250 MB)
@@ -818,14 +889,16 @@ async def push_from_shortcut(
                 content="",
                 source=clean_device,
                 from_pc_watcher=False,
+                sender_id=sender_id,
                 filename=filename or "document.pdf",
                 mime_type="application/pdf",
                 disk_path=tmp_path,
             )
             return {"ok": True, "id": item["id"], "kind": "pdf", "size_bytes": item["size_bytes"]}
 
-        # 1b. ZIP archive detection (PK magic bytes, MIME type, or .zip extension)
-        if (
+        # 1b. ZIP archive detection (only treat PK magic bytes as .zip if filename isn't another archive/Office format)
+        has_other_ext = bool(filename and "." in filename and not filename.lower().endswith(".zip"))
+        if not has_other_ext and (
             head_bytes.startswith((b"PK\x03\x04", b"PK\x05\x06"))
             or "application/zip" in content_type
             or "application/x-zip" in content_type
@@ -839,6 +912,7 @@ async def push_from_shortcut(
                 content="",
                 source=clean_device,
                 from_pc_watcher=False,
+                sender_id=sender_id,
                 filename=zip_name,
                 mime_type="application/zip",
                 disk_path=tmp_path,
@@ -853,6 +927,7 @@ async def push_from_shortcut(
                 content="",
                 source=clean_device,
                 from_pc_watcher=False,
+                sender_id=sender_id,
                 filename=filename or "file.bin",
                 mime_type=mime,
                 disk_path=tmp_path,
@@ -875,6 +950,7 @@ async def push_from_shortcut(
                 content="",
                 source=clean_device,
                 from_pc_watcher=False,
+                sender_id=sender_id,
                 filename=filename,
                 mime_type=content_type.split(";", 1)[0].strip() or "image/png",
                 disk_path=tmp_path,
@@ -889,6 +965,7 @@ async def push_from_shortcut(
                 content="",
                 source=clean_device,
                 from_pc_watcher=False,
+                sender_id=sender_id,
                 filename=filename or "file.bin",
                 mime_type=mime,
                 disk_path=tmp_path,
@@ -918,6 +995,7 @@ async def push_from_shortcut(
             content=text_value,
             source=clean_device,
             from_pc_watcher=False,
+            sender_id=sender_id,
         )
         return {"ok": True, "id": item["id"], "kind": "text", "size_bytes": item["size_bytes"]}
     except Exception:

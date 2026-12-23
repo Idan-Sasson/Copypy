@@ -120,6 +120,23 @@
 
   async function copyItem(item) {
     if (!item) return;
+    if (window.pywebview?.api?.copy_clip) {
+      const res = await window.pywebview.api.copy_clip(item.id);
+      if (res?.ok) {
+        const label =
+          item.kind === "text"
+            ? "Copied text!"
+            : item.kind === "image"
+            ? "Copied image!"
+            : item.kind === "pdf"
+            ? "Copied PDF file!"
+            : "Copied file!";
+        showToast(label);
+      } else {
+        showToast(res?.error || "Copy failed");
+      }
+      return;
+    }
     if (item.kind === "text") {
       await copyText(item.content, "Copied text!");
       return;
@@ -295,7 +312,7 @@
       wrap.addEventListener("dblclick", () => openItem(item));
       el.latestBody.appendChild(wrap);
 
-      el.latestCopyBtn.classList.add("hidden");
+      el.latestCopyBtn.classList.remove("hidden");
       el.latestOpenBtn.classList.remove("hidden");
       el.latestSaveBtn.classList.remove("hidden");
     }
@@ -351,14 +368,10 @@
 
       const btn = document.createElement("button");
       btn.className = "mini-btn";
-      btn.textContent = item.kind === "pdf" || item.kind === "file" ? "Save" : "Copy";
+      btn.textContent = "Copy";
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (item.kind === "pdf" || item.kind === "file") {
-          saveItem(item);
-        } else {
-          copyItem(item);
-        }
+        copyItem(item);
       });
       row.appendChild(btn);
 

@@ -106,6 +106,8 @@ class RemoteHubBridge:
                 "pin": self.pin,
                 "device": self.device_name,
             }
+            if self._my_remote_id:
+                params["sender_id"] = self._my_remote_id
             if filename:
                 params["filename"] = filename
             if kind == "file":
@@ -175,6 +177,7 @@ class RemoteHubBridge:
         state.remote_connected = False
         state.remote_forward_clip = self.forward_clip
         state.remote_forward_clear = self.forward_clear
+        state.remote_ssl_context = self.ssl_context
 
         ws_base = _http_to_ws_url(self.remote_url)
         params = urlencode(
