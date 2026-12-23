@@ -79,6 +79,43 @@ def _delete_clip_disk_file(item: Dict[str, Any]) -> None:
             pass
 
 
+def _cleanup_orphaned_uploads() -> None:
+    """Remove stale files in UPLOADS_DIR not referenced by current in-memory history."""
+    if not UPLOADS_DIR.exists():
+        return
+    active_names = {f"{item['id']}.bin" for item in state.history if item.get("id")}
+    for entry in UPLOADS_DIR.iterdir():
+        try:
+            if entry.is_file() and entry.name not in active_names:
+                entry.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _process_disk_image_sync(path: Path, size_bytes: int) -> tuple[int, int, Optional[bytes]]:
+    """Inspect image dimensions and fast-convert <=4MB uploads to PNG off the event loop."""
+    with Image.open(path) as img:
+        width, height = img.size
+        if size_bytes <= INLINE_THRESHOLD_BYTES:
+            if (img.format or "").upper() == "PNG":
+                return (width, height, path.read_bytes())
+            buf = io.BytesIO()
+            img.convert("RGBA").save(buf, format="PNG", compress_level=1)
+            return (width, height, buf.getvalue())
+        return (width, height, None)
+
+
+def _process_inline_image_sync(raw_bytes: bytes, is_png_header: bool) -> tuple[int, int, bytes]:
+    """Inspect image dimensions and fast-convert non-PNG images to PNG off the event loop."""
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        width, height = img.size
+        if not is_png_header and (img.format or "").upper() != "PNG":
+            buf = io.BytesIO()
+            img.convert("RGBA").save(buf, format="PNG", compress_level=1)
+            raw_bytes = buf.getvalue()
+        return (width, height, raw_bytes)
+
+
 def load_or_create_pin(override: Optional[str] = None, require_strong: bool = False) -> str:
     if override is not None:
         return override.strip()
@@ -287,20 +324,23 @@ class ServerState:
                     clean_filename += ".pdf"
             elif kind == "image":
                 try:
-                    with Image.open(disk_path) as img:
-                        width, height = img.size
-                        # Normalize small/medium images to PNG inline; keep huge images on disk
-                        if size_bytes <= INLINE_THRESHOLD_BYTES:
-                            buf = io.BytesIO()
-                            img.convert("RGBA").save(buf, format="PNG", optimize=True)
-                            png_bytes = buf.getvalue()
-                            size_bytes = len(png_bytes)
-                            content = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
-                            clean_mime = "image/png"
-                            disk_path.unlink(missing_ok=True)
-                            disk_path = None
+                    width, height, png_bytes = await asyncio.to_thread(
+                        _process_disk_image_sync, disk_path, size_bytes
+                    )
+                    if png_bytes is not None:
+                        size_bytes = len(png_bytes)
+                        clean_mime = "image/png"
+                        if size_bytes > INLINE_THRESHOLD_BYTES:
+                            final_disk_path = _clip_disk_path(clip_id)
+                            await asyncio.to_thread(final_disk_path.write_bytes, png_bytes)
+                            stored_on_disk = True
+                            content = ""
                         else:
-                            clean_mime = clean_mime or "image/png"
+                            content = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+                        disk_path.unlink(missing_ok=True)
+                        disk_path = None
+                    else:
+                        clean_mime = clean_mime or "image/png"
                 except Exception:
                     clean_mime = clean_mime or "application/octet-stream"
                     kind = "file"
@@ -321,18 +361,14 @@ class ServerState:
             else:
                 header, b64_part = "data:image/png;base64", content
             raw_bytes = base64.b64decode(b64_part)
+            width, height, raw_bytes = await asyncio.to_thread(
+                _process_inline_image_sync, raw_bytes, "image/png" in header
+            )
             size_bytes = len(raw_bytes)
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                width, height = img.size
-                if "image/png" not in header:
-                    buf = io.BytesIO()
-                    img.convert("RGBA").save(buf, format="PNG", optimize=True)
-                    raw_bytes = buf.getvalue()
-                    size_bytes = len(raw_bytes)
             clean_mime = "image/png"
             if size_bytes > INLINE_THRESHOLD_BYTES:
                 final_disk_path = _clip_disk_path(clip_id)
-                final_disk_path.write_bytes(raw_bytes)
+                await asyncio.to_thread(final_disk_path.write_bytes, raw_bytes)
                 stored_on_disk = True
                 content = ""
             else:
@@ -585,6 +621,8 @@ async def lifespan(app: FastAPI):
             disk_path=disk_path,
         )
 
+    _cleanup_orphaned_uploads()
+
     watcher = ClipboardWatcher(loop=loop, on_change=on_pc_clipboard_change)
     watcher.enabled = state.pc_watch_enabled
     watcher.start()
@@ -593,6 +631,8 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         watcher.stop()
+        state.clear_all_history()
+        _cleanup_orphaned_uploads()
 
 
 app = FastAPI(title="Copypy", lifespan=lifespan)
