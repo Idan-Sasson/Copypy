@@ -75,8 +75,11 @@ SWP_SHOWWINDOW = 0x0040
 SW_SHOWNOACTIVATE = 4
 SW_HIDE = 0
 GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
+WS_EX_NOACTIVATE = 0x08000000
 
 
 class _GUID(ctypes.Structure):
@@ -1340,6 +1343,369 @@ class DualServerRunner:
             self._thread.join(timeout=2.5)
 
 
+def _format_hud_size(size_bytes: Any) -> str:
+    try:
+        b = int(size_bytes or 0)
+    except Exception:
+        return ""
+    if b <= 0:
+        return ""
+    if b < 1024:
+        return f"{b} B"
+    if b < 1024 * 1024:
+        return f"{b / 1024:.1f} KB"
+    return f"{b / (1024 * 1024):.1f} MB"
+
+
+def _format_receive_hud_text(item: Dict[str, Any], status: str = "copied") -> Tuple[str, str]:
+    """Build concise (title, subtitle) strings for the floating receive indicator pill."""
+    raw_source = str(item.get("source") or "iPad").strip()
+    if raw_source.lower().startswith("ipad"):
+        source = "iPad"
+    elif raw_source.lower().startswith("iphone"):
+        source = "iPhone"
+    else:
+        source = raw_source[:24] or "Remote"
+
+    if status == "downloading":
+        title = f"Receiving from {source}…"
+    elif status == "received":
+        title = f"Received from {source}"
+    else:
+        title = f"Copied from {source}"
+
+    kind = str(item.get("kind") or "text")
+    size_str = _format_hud_size(item.get("size_bytes"))
+    if kind == "text":
+        snippet = " ".join(str(item.get("content") or "").split())
+        subtitle = (snippet[:48] + "…") if len(snippet) > 48 else (snippet or "Text copied")
+    elif kind == "image":
+        w, h = item.get("width"), item.get("height")
+        dims = f"{w}×{h}" if (w and h) else size_str
+        subtitle = f"Image · {dims}" if dims else "Image"
+    elif kind == "pdf":
+        fname = str(item.get("filename") or "document.pdf")
+        subtitle = f"{fname} · {size_str}" if size_str else fname
+    else:
+        fname = str(item.get("filename") or "file")
+        subtitle = f"{fname} · {size_str}" if size_str else fname
+    return (title, subtitle)
+
+
+class ReceiveIndicatorHUD:
+    """
+    Minimal, click-through, non-activating floating HUD pill shown briefly in the bottom
+    corner (tray side) whenever a clip is received from iPad / another device.
+    Never steals focus, never interrupts typing/fullscreen apps, and makes zero sound.
+    """
+
+    LOGICAL_W = 264
+    LOGICAL_H = 48
+    TARGET_OPACITY = 0.93
+
+    def __init__(self) -> None:
+        self._ui_form = None
+        self._hud = None
+        self._hud_hwnd: Optional[int] = None
+        self._anim_timer = None
+        self._title: str = ""
+        self._subtitle: str = ""
+        self._status: str = "copied"
+        self._phase: str = "hidden"  # "hidden" | "fade_in" | "hold" | "fade_out"
+        self._hold_until: float = 0.0
+        self._opacity: float = 0.0
+        self._refs: List[Any] = []
+
+    def attach_to_ui_form(self, ui_form) -> None:
+        """Create the hidden HUD Form on the WinForms STA UI thread."""
+        if not IS_WINDOWS or ui_form is None:
+            return
+        self._ui_form = ui_form
+
+        from System import Action  # type: ignore
+        from System.Drawing import (  # type: ignore
+            Color,
+            Font,
+            FontStyle,
+            Point,
+            Rectangle,
+            RectangleF,
+            Region,
+            Size,
+            SolidBrush,
+            StringFormat,
+            StringFormatFlags,
+            StringTrimming,
+            Pen,
+        )
+        from System.Drawing.Drawing2D import GraphicsPath, SmoothingMode  # type: ignore
+        from System.Drawing.Text import TextRenderingHint  # type: ignore
+        from System.Windows.Forms import (  # type: ignore
+            Form,
+            FormBorderStyle,
+            FormStartPosition,
+            Timer,
+        )
+
+        def _create() -> None:
+            try:
+                scale = _get_primary_dpi_scale()
+                pw = int(round(self.LOGICAL_W * scale))
+                ph = int(round(self.LOGICAL_H * scale))
+
+                hud = Form()
+                hud.FormBorderStyle = getattr(FormBorderStyle, "None")
+                hud.ShowInTaskbar = False
+                # Do NOT set hud.TopMost = True (WinForms TopMost setter omits SWP_NOACTIVATE);
+                # instead apply WS_EX_TOPMOST + HWND_TOPMOST via SetWindowPos(..., SWP_NOACTIVATE).
+                hud.StartPosition = FormStartPosition.Manual
+                hud.BackColor = Color.FromArgb(255, 15, 23, 42)
+                hud.Opacity = 0.0
+                hud.Size = Size(pw, ph)
+                hud.Location = Point(-10000, -10000)
+
+                # Apply click-through + non-activating + toolwindow + topmost styles AFTER Opacity creates WS_EX_LAYERED
+                hwnd = int(hud.Handle.ToInt64())
+                ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                new_ex = (
+                    (ex & ~WS_EX_APPWINDOW)
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                )
+                _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+
+                # Enable double buffering via reflection to eliminate any paint flicker
+                try:
+                    from System.Reflection import BindingFlags  # type: ignore
+
+                    prop = hud.GetType().GetProperty(
+                        "DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic
+                    )
+                    if prop is not None:
+                        prop.SetValue(hud, True, None)
+                except Exception:
+                    pass
+
+                # Rounded pill window region
+                def _rounded_rect_path(x: float, y: float, w: float, h: float, r: float):
+                    path = GraphicsPath()
+                    d = r * 2.0
+                    path.AddArc(x, y, d, d, 180.0, 90.0)
+                    path.AddArc(x + w - d, y, d, d, 270.0, 90.0)
+                    path.AddArc(x + w - d, y + h - d, d, d, 0.0, 90.0)
+                    path.AddArc(x, y + h - d, d, d, 90.0, 90.0)
+                    path.CloseFigure()
+                    return path
+
+                radius = 12.0 * scale
+                region_path = _rounded_rect_path(0.0, 0.0, float(pw), float(ph), radius)
+                hud.Region = Region(region_path)
+                region_path.Dispose()
+
+                # Pre-allocate GDI+ fonts/brushes/formats (pinned in self._refs)
+                title_font = Font("Segoe UI", 9.0, FontStyle.Bold)
+                sub_font = Font("Segoe UI", 8.0, FontStyle.Regular)
+                bg_brush = SolidBrush(Color.FromArgb(255, 15, 23, 42))
+                title_brush = SolidBrush(Color.FromArgb(255, 241, 245, 249))
+                sub_brush = SolidBrush(Color.FromArgb(255, 148, 163, 184))
+                green_dot = SolidBrush(Color.FromArgb(255, 34, 197, 94))
+                green_halo = SolidBrush(Color.FromArgb(64, 34, 197, 94))
+                green_pen = Pen(Color.FromArgb(170, 34, 197, 94), max(1.0, 1.25 * scale))
+                blue_dot = SolidBrush(Color.FromArgb(255, 56, 189, 248))
+                blue_halo = SolidBrush(Color.FromArgb(64, 56, 189, 248))
+                blue_pen = Pen(Color.FromArgb(170, 56, 189, 248), max(1.0, 1.25 * scale))
+                sf = StringFormat()
+                sf.Trimming = StringTrimming.EllipsisCharacter
+                sf.FormatFlags = StringFormatFlags.NoWrap
+
+                def _on_paint(_sender, args) -> None:
+                    g = args.Graphics
+                    g.SmoothingMode = SmoothingMode.AntiAlias
+                    g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit
+                    w = float(hud.ClientSize.Width)
+                    h = float(hud.ClientSize.Height)
+                    r = 12.0 * scale
+
+                    border_path = _rounded_rect_path(0.75, 0.75, w - 1.5, h - 1.5, r)
+                    g.FillPath(bg_brush, border_path)
+                    is_copied = self._status == "copied"
+                    g.DrawPath(green_pen if is_copied else blue_pen, border_path)
+                    border_path.Dispose()
+
+                    # Glowing status dot on the left
+                    dot_d = 8.0 * scale
+                    halo_d = 16.0 * scale
+                    dot_cx = 17.0 * scale
+                    dot_cy = h / 2.0
+                    g.FillEllipse(
+                        green_halo if is_copied else blue_halo,
+                        dot_cx - halo_d / 2.0,
+                        dot_cy - halo_d / 2.0,
+                        halo_d,
+                        halo_d,
+                    )
+                    g.FillEllipse(
+                        green_dot if is_copied else blue_dot,
+                        dot_cx - dot_d / 2.0,
+                        dot_cy - dot_d / 2.0,
+                        dot_d,
+                        dot_d,
+                    )
+
+                    # Two crisp truncated lines of text
+                    text_x = 32.0 * scale
+                    text_w = max(40.0, w - text_x - (12.0 * scale))
+                    title_rect = RectangleF(text_x, 7.0 * scale, text_w, 18.0 * scale)
+                    sub_rect = RectangleF(text_x, 24.5 * scale, text_w, 17.0 * scale)
+                    g.DrawString(self._title, title_font, title_brush, title_rect, sf)
+                    g.DrawString(self._subtitle, sub_font, sub_brush, sub_rect, sf)
+
+                hud.Paint += _on_paint
+                _user32.ShowWindow(hwnd, SW_HIDE)
+
+                anim_timer = Timer()
+                anim_timer.Interval = 20  # ~50 fps smooth fade
+
+                def _on_tick(_s, _e) -> None:
+                    now = time.monotonic()
+                    if self._phase == "fade_in":
+                        self._opacity = min(self.TARGET_OPACITY, self._opacity + 0.16)
+                        hud.Opacity = self._opacity
+                        if self._opacity >= self.TARGET_OPACITY:
+                            self._phase = "hold"
+                    elif self._phase == "hold":
+                        if now >= self._hold_until:
+                            self._phase = "fade_out"
+                    elif self._phase == "fade_out":
+                        self._opacity = max(0.0, self._opacity - 0.08)
+                        hud.Opacity = self._opacity
+                        if self._opacity <= 0.0:
+                            self._phase = "hidden"
+                            anim_timer.Stop()
+                            _user32.ShowWindow(hwnd, SW_HIDE)
+                    else:
+                        anim_timer.Stop()
+
+                anim_timer.Tick += _on_tick
+
+                self._hud = hud
+                self._hud_hwnd = hwnd
+                self._anim_timer = anim_timer
+                self._refs.extend(
+                    [
+                        hud,
+                        anim_timer,
+                        _on_paint,
+                        _on_tick,
+                        title_font,
+                        sub_font,
+                        bg_brush,
+                        title_brush,
+                        sub_brush,
+                        green_dot,
+                        green_halo,
+                        green_pen,
+                        blue_dot,
+                        blue_halo,
+                        blue_pen,
+                        sf,
+                    ]
+                )
+            except Exception:
+                _log(traceback.format_exc())
+
+        if ui_form.InvokeRequired:
+            ui_form.Invoke(Action(_create))
+        else:
+            _create()
+
+    def show_clip(self, item: Dict[str, Any], status: str = "copied") -> None:
+        """Thread-safe: display or update the subtle indicator pill without stealing focus."""
+        if not IS_WINDOWS or self._ui_form is None or self._hud is None or not self._hud_hwnd:
+            return
+        title, subtitle = _format_receive_hud_text(item, status=status)
+        hold_sec = 8.0 if status == "downloading" else 2.4
+
+        from System import Action  # type: ignore
+
+        def _show() -> None:
+            try:
+                if self._hud is None or self._hud.IsDisposed or not self._hud_hwnd:
+                    return
+                self._title = title
+                self._subtitle = subtitle
+                self._status = status
+                self._hold_until = time.monotonic() + hold_sec
+
+                w_left, w_top, w_right, w_bottom = _get_primary_work_area()
+                scale = _get_primary_dpi_scale()
+                pw = int(round(self.LOGICAL_W * scale))
+                ph = int(round(self.LOGICAL_H * scale))
+                margin = max(10, int(round(14 * scale)))
+                if _is_rtl_windows():
+                    px = w_left + margin
+                else:
+                    px = w_right - pw - margin
+                py = max(w_top + margin, w_bottom - ph - margin)
+
+                if self._phase == "hidden":
+                    self._opacity = 0.0
+                    self._hud.Opacity = 0.0
+                    self._phase = "fade_in"
+                elif self._phase == "fade_out":
+                    self._phase = "fade_in"
+
+                _user32.SetWindowPos(
+                    self._hud_hwnd,
+                    HWND_TOPMOST,
+                    px,
+                    py,
+                    pw,
+                    ph,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+                self._hud.Invalidate()
+                if self._anim_timer is not None:
+                    self._anim_timer.Start()
+            except Exception:
+                _log(traceback.format_exc())
+
+        try:
+            if not self._ui_form.IsDisposed:
+                if self._ui_form.InvokeRequired:
+                    self._ui_form.BeginInvoke(Action(_show))
+                else:
+                    _show()
+        except Exception:
+            _log(traceback.format_exc())
+
+    def dispose(self) -> None:
+        if self._ui_form is None or self._hud is None:
+            return
+        try:
+            from System import Action  # type: ignore
+
+            def _cleanup() -> None:
+                if self._anim_timer is not None:
+                    self._anim_timer.Stop()
+                    self._anim_timer.Dispose()
+                    self._anim_timer = None
+                if self._hud is not None:
+                    self._hud.Dispose()
+                    self._hud = None
+                self._hud_hwnd = None
+
+            if not self._ui_form.IsDisposed:
+                if self._ui_form.InvokeRequired:
+                    self._ui_form.Invoke(Action(_cleanup))
+                else:
+                    _cleanup()
+        except Exception:
+            pass
+
+
 class NativeWinFormsTray:
     """
     Native .NET WinForms NotifyIcon living directly on pywebview's WinForms UI thread.
@@ -1695,11 +2061,14 @@ def main() -> None:
 
     is_quitting = False
     tray_icon: Optional[NativeWinFormsTray] = None
+    receive_hud = ReceiveIndicatorHUD()
 
     def _quit_app() -> None:
         nonlocal is_quitting
         is_quitting = True
+        copypy_app.state.on_remote_clip_received = None
         drag_monitor.stop()
+        receive_hud.dispose()
         if tray_icon is not None:
             tray_icon.dispose()
         try:
@@ -1793,6 +2162,9 @@ def main() -> None:
     def _on_webview_started() -> None:
         if tray_icon is not None:
             tray_icon.attach_to_webview(tray_window)
+            if tray_icon._form is not None:
+                receive_hud.attach_to_ui_form(tray_icon._form)
+                copypy_app.state.on_remote_clip_received = receive_hud.show_clip
         # Keep the tray overlay out of the Windows Taskbar (only in the System Tray)
         _hide_window_from_taskbar(tray_window)
         # Give the movable standalone window Copypy's custom icon
@@ -1816,7 +2188,9 @@ def main() -> None:
         return True
 
     def _on_closed() -> None:
+        copypy_app.state.on_remote_clip_received = None
         drag_monitor.stop()
+        receive_hud.dispose()
         if tray_icon is not None:
             tray_icon.dispose()
         runner.stop()
@@ -1830,7 +2204,9 @@ def main() -> None:
     except Exception:
         _log(traceback.format_exc())
     finally:
+        copypy_app.state.on_remote_clip_received = None
         drag_monitor.stop()
+        receive_hud.dispose()
         if tray_icon is not None:
             tray_icon.dispose()
         runner.stop()

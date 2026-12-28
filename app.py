@@ -197,6 +197,7 @@ class ServerState:
         self.remote_forward_clear: Optional[Any] = None
         self.remote_ssl_context: Any = None
         self._remote_copy_seq: int = 0
+        self.on_remote_clip_received: Optional[Any] = None
         self.local_ips: List[str] = get_local_ips()
         self.hostname: str = socket.gethostname()
         self.history: Deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY)
@@ -449,8 +450,21 @@ class ServerState:
         if not from_pc_watcher and self.pc_auto_copy_from_remote and IS_WINDOWS:
             self._write_to_windows_clipboard(kind, content, clean_filename, final_disk_path, clip_id=clip_id)
 
+        if not from_pc_watcher and source not in ("PC App", "PC Tray"):
+            status = "copied" if (self.pc_auto_copy_from_remote and IS_WINDOWS) else "received"
+            self._notify_remote_clip(item, status=status)
+
         await self.broadcast({"type": "clip", "item": item, "sender_id": sender_id})
         return item
+
+    def _notify_remote_clip(self, item: Dict[str, Any], status: str = "copied") -> None:
+        cb = self.on_remote_clip_received
+        if cb is None:
+            return
+        try:
+            cb(dict(item), status)
+        except Exception:
+            pass
 
     def _write_to_windows_clipboard(
         self,
@@ -534,6 +548,7 @@ class ServerState:
                 disk_path=cached_disk,
                 clip_id=clip_id,
             )
+            self._notify_remote_clip(item, status="copied")
         except Exception as exc:
             print(f"[Copypy] Failed to download & copy remote file {clip_id}: {exc}")
         finally:
@@ -548,7 +563,10 @@ class ServerState:
         # Broadcast to local UI immediately so the user sees the clip without waiting for large downloads
         await self.broadcast({"type": "clip", "item": item, "sender_id": None})
 
-        if not is_from_me and self.pc_auto_copy_from_remote and IS_WINDOWS:
+        if not is_from_me and IS_WINDOWS:
+            if not self.pc_auto_copy_from_remote:
+                self._notify_remote_clip(item, status="received")
+                return
             self._remote_copy_seq += 1
             my_seq = self._remote_copy_seq
             if item.get("content"):
@@ -560,7 +578,10 @@ class ServerState:
                     None,
                     item_id,
                 )
+                self._notify_remote_clip(item, status="copied")
             elif (item.get("stored_on_disk") or item.get("kind") in ("pdf", "file", "image")) and self.remote_hub_url and item_id:
+                if int(item.get("size_bytes") or 0) >= 2 * 1024 * 1024:
+                    self._notify_remote_clip(item, status="downloading")
                 asyncio.create_task(
                     asyncio.to_thread(self._download_and_copy_remote_file, dict(item), my_seq)
                 )
