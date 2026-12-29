@@ -400,11 +400,31 @@
     }
   }
 
-  function renderDevices() {
-    const count = state.devices.length;
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      el.statusText.textContent = `${count} device${count === 1 ? "" : "s"} online`;
+  function renderStatusBadge() {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      el.statusBadge.className = "mini-status disconnected";
+      el.statusText.textContent = "Reconnecting…";
+      return;
     }
+    const count = state.devices.length;
+    const info = state.serverInfo;
+    el.statusBadge.className = "mini-status connected";
+    if (info && info.hybrid_mode) {
+      el.statusText.textContent = info.remote_connected
+        ? `Local + Hub · ${count}`
+        : `Local · Hub offline`;
+    } else if (info && info.remote_hub_url && !info.local_server_active) {
+      el.statusBadge.className = info.remote_connected ? "mini-status connected" : "mini-status connecting";
+      el.statusText.textContent = info.remote_connected
+        ? `Hub · ${count} device${count === 1 ? "" : "s"}`
+        : "Connecting to hub…";
+    } else {
+      el.statusText.textContent = `Local · ${count} device${count === 1 ? "" : "s"}`;
+    }
+  }
+
+  function renderDevices() {
+    renderStatusBadge();
     el.devicesChips.innerHTML = "";
     for (const dev of state.devices) {
       const chip = document.createElement("span");
@@ -423,36 +443,52 @@
     if (!state.serverInfo) return;
     const {
       primary_url,
+      local_url,
+      server_url,
       pin,
       cert_url,
       funnel_active,
       funnel_enable_url,
       remote_hub_url,
       remote_connected,
+      hybrid_mode,
     } = state.serverInfo;
-    const q = pin ? `?pin=${encodeURIComponent(pin)}` : "";
-    el.pinChip.textContent = pin ? `KEY ${pin}` : "No Key";
-    el.ipadUrlCode.textContent = `${primary_url}/${q}`;
-    el.getShortcutCode.textContent = `${primary_url}/api/latest${q}`;
-    el.pushShortcutCode.textContent = `${primary_url}/api/push${q}`;
+    const baseUrl = local_url || primary_url;
+    const pairParams = new URLSearchParams();
+    if (pin) pairParams.set("pin", pin);
+    if (server_url && server_url !== baseUrl) pairParams.set("server", server_url);
+    const pairQ = pairParams.toString() ? `?${pairParams.toString()}` : "";
+    const pinQ = pin ? `?pin=${encodeURIComponent(pin)}` : "";
 
-    if (remote_hub_url) {
+    el.pinChip.textContent = pin ? `KEY ${pin}` : "No Key";
+    el.ipadUrlCode.textContent = `${baseUrl}/${pairQ}`;
+    el.getShortcutCode.textContent = `${baseUrl}/api/latest${pinQ}`;
+    el.pushShortcutCode.textContent = `${baseUrl}/api/push${pinQ}`;
+
+    if (hybrid_mode) {
+      el.ipadUrlLabel.textContent = "⚡ iPad URL (Local default + Server fallback)";
+      el.hubStateLabel.textContent = remote_connected ? "● Fallback Ready" : "○ Server Offline (using Local)";
+      if (!el.hubUrlInput.matches(":focus")) el.hubUrlInput.value = remote_hub_url || "";
+      if (!el.hubPinInput.matches(":focus") && pin) el.hubPinInput.value = pin;
+      el.funnelBanner.classList.add("hidden");
+      el.certRow.classList.toggle("hidden", !cert_url);
+      if (cert_url) el.certUrlCode.textContent = cert_url;
+    } else if (remote_hub_url) {
       el.ipadUrlLabel.textContent = "🏠 Homeserver URL (Any Internet)";
       el.hubStateLabel.textContent = remote_connected ? "● Connected" : "○ Connecting…";
       if (!el.hubUrlInput.matches(":focus")) el.hubUrlInput.value = remote_hub_url;
       if (!el.hubPinInput.matches(":focus") && pin) el.hubPinInput.value = pin;
       el.funnelBanner.classList.add("hidden");
       el.certRow.classList.add("hidden");
-      el.statusBadge.className = remote_connected ? "mini-status connected" : "mini-status connecting";
-      if (!remote_connected) el.statusText.textContent = "Connecting to hub…";
     } else if (funnel_active) {
       el.ipadUrlLabel.textContent = "🌐 iPad URL (Any Internet)";
-      el.hubStateLabel.textContent = "Standalone PC";
+      el.hubStateLabel.textContent = "Local only";
       el.funnelBanner.classList.add("hidden");
-      el.certRow.classList.add("hidden");
+      el.certRow.classList.toggle("hidden", !cert_url);
+      if (cert_url) el.certUrlCode.textContent = cert_url;
     } else if (funnel_enable_url) {
       el.ipadUrlLabel.textContent = "iPad URL (Local Wi-Fi)";
-      el.hubStateLabel.textContent = "Standalone PC";
+      el.hubStateLabel.textContent = "Local only";
       el.funnelBanner.classList.remove("hidden");
       el.funnelStatusLabel.textContent = "🌐 Enable Any-Internet Access (no VPN on iPad):";
       el.enableFunnelBtn.classList.remove("hidden");
@@ -460,12 +496,13 @@
       el.certRow.classList.toggle("hidden", !cert_url);
       if (cert_url) el.certUrlCode.textContent = cert_url;
     } else {
-      el.ipadUrlLabel.textContent = "iPad URL";
-      el.hubStateLabel.textContent = "Standalone PC";
+      el.ipadUrlLabel.textContent = "iPad URL (Local Wi-Fi)";
+      el.hubStateLabel.textContent = "Local only";
       el.funnelBanner.classList.add("hidden");
       el.certRow.classList.toggle("hidden", !cert_url);
       if (cert_url) el.certUrlCode.textContent = cert_url;
     }
+    renderStatusBadge();
   }
 
   function sendClip(kind, content, filename = null, mimeType = null) {
@@ -675,15 +712,11 @@
     el.saveHubBtn.addEventListener("click", async () => {
       const url = (el.hubUrlInput.value || "").trim();
       const key = (el.hubPinInput.value || "").trim();
-      if (!url) {
-        showToast("Enter your homeserver URL");
-        return;
-      }
       if (window.pywebview?.api?.set_remote_hub) {
         const res = await window.pywebview.api.set_remote_hub(url, key);
         if (res?.ok) {
           if (key) state.pin = key;
-          showToast("Linking to homeserver…");
+          showToast(url ? "Saved fallback hub — connecting…" : "Switched to Local only");
         }
       }
     });

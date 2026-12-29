@@ -922,13 +922,13 @@ class DesktopBridge:
                 os.startfile(url)  # type: ignore[attr-defined]
 
     def set_remote_hub(self, remote_url: str, pin: str) -> Dict[str, Any]:
-        """Save homeserver URL & pairing key to certs/config.json and connect immediately."""
+        """Save homeserver fallback URL & pairing key to certs/config.json and apply immediately."""
         clean_url = (remote_url or "").strip().rstrip("/")
         clean_pin = (pin or "").strip()
         if clean_url and not (clean_url.startswith("https://") or clean_url.startswith("http://")):
             clean_url = "https://" + clean_url
         save_client_config(remote_url=clean_url or None, pin=clean_pin or None)
-        if self._runner is not None and clean_url:
+        if self._runner is not None:
             self._runner.switch_remote_hub(clean_url, clean_pin or copypy_app.state.pin)
         return {"ok": True, "remote_url": clean_url}
 
@@ -1136,12 +1136,14 @@ class DesktopBridge:
 
 class DualServerRunner:
     """
-    Runs Copypy in one of two modes on a single shared asyncio event loop:
-    - Remote Hub Client Mode (--connect https://homeserver...): runs only a lightweight
-      localhost UI server + Windows ClipboardWatcher + outbound RemoteHubBridge (wss://).
-      Zero Tailscale/VPN or open ports required on this PC!
-    - Standalone Host Mode: runs both the LAN HTTPS server (for iPad) and localhost UI server,
-      plus optional Tailscale Funnel on this PC.
+    Runs Copypy in Local-First Hybrid Mode on a single shared asyncio event loop:
+    - ALWAYS runs the Local LAN HTTPS server (0.0.0.0:8443) + HTTP cert helper (:8000)
+      + localhost UI server (127.0.0.1:8787) + Windows ClipboardWatcher so iPad/devices
+      on the same Wi-Fi connect locally by default with zero internet dependency.
+    - When a remote homeserver URL is configured (certs/config.json or --connect), ALSO
+      runs an outbound RemoteHubBridge (wss://) in parallel so devices automatically fall
+      back to the homeserver whenever local LAN isn't reachable — and keep working locally
+      without interruption whenever the homeserver is down!
     """
 
     def __init__(
@@ -1175,45 +1177,22 @@ class DualServerRunner:
 
     def start(self) -> None:
         copypy_app.state.pc_watch_enabled = IS_WINDOWS and (not self.no_watch)
-
-        if self.remote_url:
-            # Remote Hub Client Mode (connects outbound to homeserver!)
-            copypy_app.state.https_enabled = False
-            copypy_app.state.remote_hub_url = self.remote_url
-            copypy_app.state.public_url = self.remote_url
-            copypy_app.state.funnel_active = True
-            copypy_app.state.pin = copypy_app.load_or_create_pin(self.pin_override, require_strong=False)
-
-            local_config = uvicorn.Config(
-                copypy_app.app,
-                host="127.0.0.1",
-                port=self.local_ui_port,
-                lifespan="on",  # Starts Windows ClipboardWatcher
-                ws_max_size=copypy_app.MAX_PAYLOAD_BYTES,
-                log_level="warning",
-            )
-            self.local_server = uvicorn.Server(local_config)
-            self.local_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
-            self._bridge = RemoteHubBridge(
-                remote_url=self.remote_url,
-                pin=copypy_app.state.pin,
-                device_name=self.device_name,
-            )
-            self._thread = threading.Thread(target=self._run_loop, name="CopypyClient", daemon=True)
-            self._thread.start()
-            _log(f"Started in Remote Hub Client Mode -> {self.remote_url}")
-            return
-
-        # Standalone Local Host Mode
         copypy_app.state.https_enabled = self.use_https
         copypy_app.state.port = self.https_port
-        ts_quick = get_tailscale_status() if self.use_funnel else None
-        require_strong = bool(self.use_funnel and ts_quick and ts_quick.installed)
+        copypy_app.state.local_server_active = True
+
+        ts_quick = get_tailscale_status() if (self.use_funnel and not self.remote_url) else None
+        require_strong = bool(self.remote_url or (self.use_funnel and ts_quick and ts_quick.installed))
         copypy_app.state.pin = copypy_app.load_or_create_pin(
             self.pin_override,
             require_strong=require_strong,
         )
-        if ts_quick and ts_quick.public_url:
+
+        if self.remote_url:
+            copypy_app.state.remote_hub_url = self.remote_url
+            copypy_app.state.public_url = self.remote_url
+            copypy_app.state.funnel_active = True
+        elif ts_quick and ts_quick.public_url:
             copypy_app.state.public_url = ts_quick.public_url
             copypy_app.state.funnel_active = ts_quick.funnel_active
 
@@ -1239,6 +1218,7 @@ class DualServerRunner:
             port=self.https_port,
             ssl_certfile=ssl_certfile,
             ssl_keyfile=ssl_keyfile,
+            lifespan="off",
             ws_max_size=copypy_app.MAX_PAYLOAD_BYTES,
             log_level="warning",
         )
@@ -1246,7 +1226,7 @@ class DualServerRunner:
             copypy_app.app,
             host="127.0.0.1",
             port=self.local_ui_port,
-            lifespan="off",
+            lifespan="on",  # Starts Windows ClipboardWatcher once
             ws_max_size=copypy_app.MAX_PAYLOAD_BYTES,
             log_level="warning",
         )
@@ -1255,35 +1235,68 @@ class DualServerRunner:
         self.lan_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self.local_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
 
+        if self.remote_url:
+            self._bridge = RemoteHubBridge(
+                remote_url=self.remote_url,
+                pin=copypy_app.state.pin,
+                device_name=self.device_name,
+                lan_url=copypy_app.state.lan_url(),
+            )
+            _log(
+                f"Started in Hybrid Mode (Local: {copypy_app.state.lan_url()} + Fallback Hub: {self.remote_url})"
+            )
+        else:
+            _log(f"Started in Local Mode ({copypy_app.state.lan_url()})")
+
         self._thread = threading.Thread(target=self._run_loop, name="CopypyServer", daemon=True)
         self._thread.start()
 
-        if self.use_funnel:
+        if self.use_funnel and not self.remote_url:
             threading.Thread(target=self._setup_funnel_bg, name="FunnelSetup", daemon=True).start()
 
     def switch_remote_hub(self, remote_url: str, pin: str) -> None:
-        """Hot-switch to a remote homeserver hub URL without restarting the desktop app."""
-        self.remote_url = remote_url.strip().rstrip("/")
-        copypy_app.state.pin = pin.strip()
-        copypy_app.state.remote_hub_url = self.remote_url
-        copypy_app.state.public_url = self.remote_url
-        copypy_app.state.funnel_active = True
+        """Hot-switch (or disable) the fallback remote homeserver hub while keeping local LAN active."""
+        clean_url = (remote_url or "").strip().rstrip("/") or None
+        self.remote_url = clean_url
+        if pin.strip():
+            copypy_app.state.pin = pin.strip()
+        copypy_app.state.remote_hub_url = clean_url
+        if clean_url:
+            copypy_app.state.public_url = clean_url
+            copypy_app.state.funnel_active = True
+        else:
+            copypy_app.state.public_url = None
+            copypy_app.state.funnel_active = False
+            copypy_app.state.remote_connected = False
+            copypy_app.state.remote_devices = None
+            copypy_app.state.remote_forward_clip = None
+            copypy_app.state.remote_forward_clear = None
 
         async def _restart_bridge() -> None:
             if self._bridge is not None:
                 self._bridge.stop()
+                self._bridge = None
             if self._bridge_task is not None and not self._bridge_task.done():
                 self._bridge_task.cancel()
                 try:
                     await self._bridge_task
                 except Exception:
                     pass
-            self._bridge = RemoteHubBridge(
-                remote_url=self.remote_url,
-                pin=copypy_app.state.pin,
-                device_name=self.device_name,
+                self._bridge_task = None
+            if self.remote_url:
+                self._bridge = RemoteHubBridge(
+                    remote_url=self.remote_url,
+                    pin=copypy_app.state.pin,
+                    device_name=self.device_name,
+                    lan_url=copypy_app.state.lan_url(),
+                )
+                self._bridge_task = asyncio.create_task(self._bridge.run())
+            await copypy_app.state.broadcast(
+                {"type": "server_info", "server_info": copypy_app.state.server_info_payload()}
             )
-            self._bridge_task = asyncio.create_task(self._bridge.run())
+            await copypy_app.state.broadcast(
+                {"type": "devices", "devices": copypy_app.state.device_list()}
+            )
 
         if self._loop is not None and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(_restart_bridge(), self._loop)
@@ -1998,7 +2011,7 @@ def main() -> None:
     pin_override = args.pin if args.pin is not None else cfg.get("pin")
     device_name = args.device_name or cfg.get("device_name")
 
-    local_ui_port = _find_free_local_port() if remote_url else _pick_local_port(args.local_port)
+    local_ui_port = _pick_local_port(args.local_port)
     runner = DualServerRunner(
         https_port=args.port,
         http_helper_port=args.http_port,

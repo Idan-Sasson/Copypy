@@ -25,8 +25,20 @@ SERVER_CERT_PATH = CERTS_DIR / "server.crt"
 SERVER_KEY_PATH = CERTS_DIR / "server.key"
 
 
+def _is_rfc1918_lan(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+        return (
+            addr in ipaddress.ip_network("192.168.0.0/16")
+            or addr in ipaddress.ip_network("10.0.0.0/8")
+            or addr in ipaddress.ip_network("172.16.0.0/12")
+        )
+    except ValueError:
+        return False
+
+
 def get_local_ips() -> List[str]:
-    """Detect non-loopback IPv4 addresses for this machine."""
+    """Detect non-loopback IPv4 addresses for this machine, prioritizing LAN Wi-Fi IPs over Tailscale 100.x."""
     ips: List[str] = []
 
     # Primary outbound interface IP (most reliable for LAN Wi-Fi)
@@ -49,7 +61,10 @@ def get_local_ips() -> List[str]:
     except OSError:
         pass
 
-    return ips
+    # Always prefer real RFC1918 LAN IPs (192.168.x.x / 10.x.x.x / 172.16-31.x.x) ahead of Tailscale 100.x
+    lan_first = [ip for ip in ips if _is_rfc1918_lan(ip)]
+    other = [ip for ip in ips if not _is_rfc1918_lan(ip)]
+    return lan_first + other
 
 
 def _generate_key() -> rsa.RSAPrivateKey:

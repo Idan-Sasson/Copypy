@@ -181,13 +181,13 @@
       </div>
 
       <div class="connect-box">
-        <div class="connect-label">1. Open this link in Safari on your iPad (same Wi-Fi):</div>
+        <div class="connect-label">1. Open this link in Safari on your iPad (Local by default, auto-fallback to Server):</div>
         <div class="url-copy-row">
           <code id="ipadUrlText" class="url-code">Loading…</code>
           <button id="copyIpadUrlBtn" class="btn btn-primary btn-sm">Copy</button>
         </div>
         <div class="pin-display">
-          Pairing PIN: <strong id="modalPinText">—</strong>
+          Pairing Key: <strong id="modalPinText">—</strong>
         </div>
       </div>
 
@@ -273,6 +273,20 @@
           <input type="checkbox" id="pcAutoCopyToggle" checked />
           <span class="slider"></span>
         </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="device-rename-block">
+          <div class="setting-title">Endpoints (Local first → Server fallback)</div>
+          <div class="setting-desc" style="margin-bottom:8px;">Tries your PC's local Wi-Fi URL first; automatically switches to your homeserver if local isn't reachable.</div>
+          <div class="rename-row" style="margin-bottom:6px;">
+            <input type="url" id="localUrlInput" placeholder="Local PC URL (e.g. https://192.168.10.6:8443)" autocomplete="off" autocapitalize="none" spellcheck="false" />
+          </div>
+          <div class="rename-row">
+            <input type="url" id="serverUrlInput" placeholder="Fallback Server URL (e.g. https://beast...ts.net:10000)" autocomplete="off" autocapitalize="none" spellcheck="false" />
+            <button id="saveEndpointsBtn" class="btn btn-primary btn-sm">Save</button>
+          </div>
+        </div>
       </div>
 
       <div class="setting-row">

@@ -28,6 +28,7 @@ from urllib.parse import quote, urlencode
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
@@ -189,15 +190,18 @@ class ServerState:
         self.public_url: Optional[str] = None
         self.funnel_active: bool = False
         self.funnel_enable_url: Optional[str] = None
-        # Remote hub client mode (when this PC connects to a central homeserver)
+        # Remote hub bridge (runs alongside local LAN server in hybrid mode)
         self.remote_hub_url: Optional[str] = None
         self.remote_connected: bool = False
+        self.remote_self_id: Optional[str] = None
         self.remote_devices: Optional[List[Dict[str, str]]] = None
         self.remote_forward_clip: Optional[Any] = None
         self.remote_forward_clear: Optional[Any] = None
         self.remote_ssl_context: Any = None
         self._remote_copy_seq: int = 0
         self.on_remote_clip_received: Optional[Any] = None
+        self.local_server_active: bool = False
+        self.known_peer_lan_url: Optional[str] = None
         self.local_ips: List[str] = get_local_ips()
         self.hostname: str = socket.gethostname()
         self.history: Deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY)
@@ -212,23 +216,41 @@ class ServerState:
         host = self.local_ips[0] if self.local_ips else "localhost"
         return f"{scheme}://{host}:{self.port}"
 
+    def local_endpoint_url(self) -> Optional[str]:
+        if self.local_server_active or self.https_enabled:
+            return self.lan_url()
+        if self.known_peer_lan_url:
+            return self.known_peer_lan_url
+        return None
+
+    def server_endpoint_url(self) -> Optional[str]:
+        if self.remote_hub_url:
+            return self.remote_hub_url
+        if self.funnel_active and self.public_url:
+            return self.public_url
+        return None
+
     def primary_url(self) -> str:
+        # Local-first by default when local LAN server is active; fallback to server/public URL
+        if self.local_server_active or self.https_enabled:
+            return self.lan_url()
         if self.funnel_active and self.public_url:
             return self.public_url
         return self.lan_url()
 
     def all_urls(self) -> List[str]:
         urls: List[str] = []
-        if self.funnel_active and self.public_url:
-            urls.append(self.public_url)
         scheme = "https" if self.https_enabled else "http"
-        urls.extend([f"{scheme}://{ip}:{self.port}" for ip in self.local_ips])
+        if self.local_server_active or self.https_enabled:
+            urls.extend([f"{scheme}://{ip}:{self.port}" for ip in self.local_ips])
+        if self.funnel_active and self.public_url and self.public_url not in urls:
+            urls.append(self.public_url)
+        if not (self.local_server_active or self.https_enabled):
+            urls.extend([f"{scheme}://{ip}:{self.port}" for ip in self.local_ips if f"{scheme}://{ip}:{self.port}" not in urls])
         urls.append(f"{scheme}://localhost:{self.port}")
         return urls
 
     def cert_download_url(self) -> Optional[str]:
-        if self.funnel_active:
-            return None  # Tailscale Funnel uses a real trusted Let's Encrypt cert!
         if not self.https_enabled:
             return None
         host = self.local_ips[0] if self.local_ips else "localhost"
@@ -237,12 +259,22 @@ class ServerState:
         return f"https://{host}:{self.port}/cert"
 
     def device_list(self) -> List[Dict[str, str]]:
-        if self.remote_hub_url and self.remote_devices is not None:
-            return list(self.remote_devices)
-        return [
+        local_devs = [
             {"id": cid, "name": info["name"], "platform": info["platform"]}
             for cid, info in self.clients.items()
         ]
+        if self.remote_hub_url and self.remote_connected and self.remote_devices:
+            merged = list(local_devs)
+            seen_ids = {d["id"] for d in merged}
+            if self.remote_self_id:
+                seen_ids.add(self.remote_self_id)
+            for dev in self.remote_devices:
+                did = dev.get("id")
+                if did and did not in seen_ids:
+                    seen_ids.add(did)
+                    merged.append(dev)
+            return merged
+        return local_devs
 
     def settings_payload(self) -> Dict[str, Any]:
         return {
@@ -254,8 +286,12 @@ class ServerState:
     def server_info_payload(self) -> Dict[str, Any]:
         return {
             "primary_url": self.primary_url(),
+            "local_url": self.local_endpoint_url(),
+            "server_url": self.server_endpoint_url(),
             "lan_url": self.lan_url(),
             "public_url": self.public_url,
+            "local_server_active": self.local_server_active or self.https_enabled,
+            "hybrid_mode": bool((self.local_server_active or self.https_enabled) and self.remote_hub_url),
             "funnel_active": self.funnel_active,
             "funnel_enable_url": self.funnel_enable_url,
             "remote_hub_url": self.remote_hub_url,
@@ -304,8 +340,9 @@ class ServerState:
         filename: Optional[str] = None,
         mime_type: Optional[str] = None,
         disk_path: Optional[Path] = None,
+        clip_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        clip_id = uuid.uuid4().hex[:12]
+        clip_id = (clip_id or "").strip()[:24] or uuid.uuid4().hex[:12]
         width: Optional[int] = None
         height: Optional[int] = None
         size_bytes = len(content.encode("utf-8"))
@@ -427,23 +464,7 @@ class ServerState:
             "from_pc": from_pc_watcher,
         }
 
-        # In remote hub client mode, forward local PC clips up to the central homeserver
-        if self.remote_hub_url and self.remote_forward_clip is not None:
-            forwarded = await self.remote_forward_clip(
-                kind=kind,
-                content=content,
-                source=source,
-                filename=clean_filename,
-                mime_type=clean_mime,
-                disk_path=final_disk_path,
-            )
-            if not from_pc_watcher and self.pc_auto_copy_from_remote and IS_WINDOWS:
-                self._write_to_windows_clipboard(kind, content, clean_filename, final_disk_path, clip_id=clip_id)
-            if forwarded:
-                if final_disk_path is not None:
-                    final_disk_path.unlink(missing_ok=True)
-                return item
-
+        # Always store locally & broadcast locally IMMEDIATELY (local-first: zero latency & works when server is down!)
         self._append_history(item)
 
         # If clip came from a remote device (or browser drop), copy it to the Windows PC clipboard
@@ -455,6 +476,25 @@ class ServerState:
             self._notify_remote_clip(item, status=status)
 
         await self.broadcast({"type": "clip", "item": item, "sender_id": sender_id})
+
+        # In hybrid mode, also mirror clips to the remote homeserver asynchronously whenever connected
+        if self.remote_hub_url and self.remote_connected and self.remote_forward_clip is not None:
+            async def _bg_forward() -> None:
+                try:
+                    await self.remote_forward_clip(
+                        kind=kind,
+                        content=content,
+                        source=source,
+                        filename=clean_filename,
+                        mime_type=clean_mime,
+                        disk_path=final_disk_path,
+                        clip_id=clip_id,
+                    )
+                except Exception:
+                    pass
+
+            asyncio.create_task(_bg_forward())
+
         return item
 
     def _notify_remote_clip(self, item: Dict[str, Any], status: str = "copied") -> None:
@@ -657,6 +697,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Copypy", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
+)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -724,6 +771,9 @@ async def get_info(request: Request, pin: Optional[str] = Query(default=None)):
             "pin_required": bool(state.pin),
             "https": state.https_enabled or state.funnel_active,
             "funnel_active": state.funnel_active,
+            "local_server_active": state.local_server_active or state.https_enabled,
+            "local_url": state.local_endpoint_url() if authorized else None,
+            "server_url": state.server_endpoint_url() if authorized else None,
             "cert_url": state.cert_download_url() if authorized else None,
             "hostname": state.hostname if authorized else None,
             "primary_url": state.primary_url() if authorized else None,
@@ -779,11 +829,10 @@ async def push_pc_clipboard(request: Request, pin: Optional[str] = Query(default
 @app.post("/api/clear")
 async def clear_history(request: Request, pin: Optional[str] = Query(default=None)):
     _require_auth(request, pin)
-    if state.remote_hub_url and state.remote_forward_clear is not None:
-        await state.remote_forward_clear()
-        return {"ok": True}
     state.clear_all_history()
     await state.broadcast({"type": "cleared"})
+    if state.remote_hub_url and state.remote_connected and state.remote_forward_clear is not None:
+        asyncio.create_task(state.remote_forward_clear())
     return {"ok": True}
 
 
@@ -899,6 +948,7 @@ async def push_from_shortcut(
     filename: Optional[str] = Query(default=None),
     as_file: bool = Query(default=False),
     sender_id: Optional[str] = Query(default=None),
+    clip_id: Optional[str] = Query(default=None),
 ):
     """
     Receive raw text, image, PDF, or any file (up to MAX_FILE_MB, default 250 MB)
@@ -954,6 +1004,7 @@ async def push_from_shortcut(
                 filename=filename or "document.pdf",
                 mime_type="application/pdf",
                 disk_path=tmp_path,
+                clip_id=clip_id,
             )
             return {"ok": True, "id": item["id"], "kind": "pdf", "size_bytes": item["size_bytes"]}
 
@@ -977,6 +1028,7 @@ async def push_from_shortcut(
                 filename=zip_name,
                 mime_type="application/zip",
                 disk_path=tmp_path,
+                clip_id=clip_id,
             )
             return {"ok": True, "id": item["id"], "kind": "file", "size_bytes": item["size_bytes"]}
 
@@ -992,6 +1044,7 @@ async def push_from_shortcut(
                 filename=filename or "file.bin",
                 mime_type=mime,
                 disk_path=tmp_path,
+                clip_id=clip_id,
             )
             return {"ok": True, "id": item["id"], "kind": "file", "size_bytes": item["size_bytes"]}
 
@@ -1015,6 +1068,7 @@ async def push_from_shortcut(
                 filename=filename,
                 mime_type=content_type.split(";", 1)[0].strip() or "image/png",
                 disk_path=tmp_path,
+                clip_id=clip_id,
             )
             return {"ok": True, "id": item["id"], "kind": item["kind"], "size_bytes": item["size_bytes"]}
 
@@ -1030,6 +1084,7 @@ async def push_from_shortcut(
                 filename=filename or "file.bin",
                 mime_type=mime,
                 disk_path=tmp_path,
+                clip_id=clip_id,
             )
             return {"ok": True, "id": item["id"], "kind": "file", "size_bytes": item["size_bytes"]}
 
@@ -1057,6 +1112,7 @@ async def push_from_shortcut(
             source=clean_device,
             from_pc_watcher=False,
             sender_id=sender_id,
+            clip_id=clip_id,
         )
         return {"ok": True, "id": item["id"], "kind": "text", "size_bytes": item["size_bytes"]}
     except Exception:
@@ -1070,6 +1126,7 @@ async def websocket_endpoint(
     pin: Optional[str] = Query(default=None),
     device: str = Query(default="Browser"),
     platform: str = Query(default="unknown"),
+    lan_url: Optional[str] = Query(default=None),
 ):
     await websocket.accept()
     ip = _client_ip_from_headers(websocket.headers, websocket.client)
@@ -1084,6 +1141,12 @@ async def websocket_endpoint(
         await websocket.close(code=4001, reason="Invalid PIN")
         return
     state.rate_limiter.record_success(ip)
+
+    if lan_url and (lan_url.startswith("https://") or lan_url.startswith("http://")):
+        clean_lan = lan_url.strip().rstrip("/")[:120]
+        if state.known_peer_lan_url != clean_lan:
+            state.known_peer_lan_url = clean_lan
+            await state.broadcast({"type": "server_info", "server_info": state.server_info_payload()})
 
     client_id = uuid.uuid4().hex[:10]
     state.clients[client_id] = {
@@ -1127,6 +1190,7 @@ async def websocket_endpoint(
                 source = msg.get("source") or state.clients[client_id]["name"]
                 filename = msg.get("filename")
                 mime_type = msg.get("mime_type")
+                clip_id = msg.get("clip_id")
                 if kind in ("text", "image", "pdf", "file") and isinstance(content, str) and content:
                     await state.add_and_broadcast_clip(
                         kind=kind,
@@ -1136,6 +1200,7 @@ async def websocket_endpoint(
                         sender_id=client_id,
                         filename=str(filename)[:120] if filename else None,
                         mime_type=str(mime_type)[:100] if mime_type else None,
+                        clip_id=str(clip_id)[:24] if clip_id else None,
                     )
             elif msg_type == "rename":
                 new_name = str(msg.get("name") or "").strip()[:40]

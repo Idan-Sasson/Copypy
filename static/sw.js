@@ -1,4 +1,4 @@
-const CACHE_NAME = "copypy-shell-v9";
+const CACHE_NAME = "copypy-shell-v10";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
@@ -32,6 +32,7 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (
+    url.origin !== self.location.origin ||
     event.request.method !== "GET" ||
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/ws") ||

@@ -17,6 +17,24 @@
 
   const detected = detectPlatform();
 
+  function normalizeEndpoint(raw) {
+    const clean = String(raw || "").trim().replace(/\/+$/, "");
+    if (!clean) return "";
+    if (/^https?:\/\//i.test(clean)) return clean;
+    return `https://${clean}`;
+  }
+
+  function isLocalEndpoint(urlStr) {
+    try {
+      const host = new URL(urlStr).hostname.toLowerCase();
+      if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".local")) return true;
+      if (/^192\.168\./.test(host) || /^10\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   // --- App State ---
   const state = {
     pin: "",
@@ -25,6 +43,12 @@
     reconnectDelay: 1000,
     reconnectTimer: null,
     pingTimer: null,
+    localProbeTimer: null,
+    localUrl: normalizeEndpoint(localStorage.getItem("copypy_local_url") || ""),
+    serverUrl: normalizeEndpoint(localStorage.getItem("copypy_server_url") || ""),
+    activeOrigin: location.origin,
+    activeMode: isLocalEndpoint(location.origin) ? "local" : "server",
+    switchingEndpoint: false,
     history: [],
     selectedId: null,
     pendingTapCopyId: null,
@@ -40,6 +64,21 @@
     // Pre-decoded image Blobs keyed by item.id so Safari clipboard.write() runs synchronously inside tap handler
     blobCache: new Map(),
   };
+
+  function apiUrl(path) {
+    const base = state.activeOrigin || location.origin;
+    return `${base}${path}`;
+  }
+
+  function wsBaseFromHttp(origin) {
+    if (origin.startsWith("https://")) return "wss://" + origin.slice("https://".length);
+    if (origin.startsWith("http://")) return "ws://" + origin.slice("http://".length);
+    return (location.protocol === "https:" ? "wss://" : "ws://") + origin;
+  }
+
+  function activeModeLabel() {
+    return state.activeMode === "local" ? "Local" : "Server";
+  }
 
   // --- DOM Elements ---
   const el = {
@@ -93,6 +132,9 @@
     pcAutoCopyToggle: document.getElementById("pcAutoCopyToggle"),
     deviceNameInput: document.getElementById("deviceNameInput"),
     saveDeviceNameBtn: document.getElementById("saveDeviceNameBtn"),
+    localUrlInput: document.getElementById("localUrlInput"),
+    serverUrlInput: document.getElementById("serverUrlInput"),
+    saveEndpointsBtn: document.getElementById("saveEndpointsBtn"),
   };
 
   // --- Utilities ---
@@ -157,7 +199,7 @@
   function clipFileUrl(item, download = false) {
     const params = new URLSearchParams({ pin: state.pin || "" });
     if (download) params.set("download", "true");
-    return `/api/clip/${encodeURIComponent(item.id)}?${params.toString()}`;
+    return apiUrl(`/api/clip/${encodeURIComponent(item.id)}?${params.toString()}`);
   }
 
   async function shareFileItem(item) {
@@ -535,7 +577,7 @@
     }
 
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      el.statusText.textContent = `Connected · ${count} device${count === 1 ? "" : "s"}`;
+      el.statusText.textContent = `${activeModeLabel()} · ${count} device${count === 1 ? "" : "s"}`;
     }
   }
 
@@ -545,6 +587,12 @@
     el.pcAutoCopyToggle.checked = !!state.settings.pc_auto_copy_from_remote;
     el.deviceNameTag.textContent = state.deviceName;
     el.deviceNameInput.value = state.deviceName;
+    if (el.localUrlInput && !el.localUrlInput.matches(":focus")) {
+      el.localUrlInput.value = state.localUrl || "";
+    }
+    if (el.serverUrlInput && !el.serverUrlInput.matches(":focus")) {
+      el.serverUrlInput.value = state.serverUrl || "";
+    }
 
     const isWin = !!state.settings.is_windows;
     el.pcWatchRow.classList.toggle("hidden", !isWin);
@@ -552,16 +600,42 @@
     el.pushPcBtn.classList.toggle("hidden", !isWin);
   }
 
+  function syncEndpointsFromServerInfo(info) {
+    if (!info) return;
+    if (info.local_url) {
+      const cleanLocal = normalizeEndpoint(info.local_url);
+      if (cleanLocal && cleanLocal !== state.localUrl) {
+        state.localUrl = cleanLocal;
+        localStorage.setItem("copypy_local_url", cleanLocal);
+      }
+    }
+    if (info.server_url) {
+      const cleanServer = normalizeEndpoint(info.server_url);
+      if (cleanServer && cleanServer !== state.serverUrl) {
+        state.serverUrl = cleanServer;
+        localStorage.setItem("copypy_server_url", cleanServer);
+      }
+    }
+    renderSettings();
+  }
+
   function renderServerInfo() {
     if (!state.serverInfo) return;
-    const { primary_url, pin, cert_url, https } = state.serverInfo;
-    const pairUrl = pin ? `${primary_url}/?pin=${encodeURIComponent(pin)}` : primary_url;
+    syncEndpointsFromServerInfo(state.serverInfo);
+    const { primary_url, local_url, server_url, pin, cert_url, https } = state.serverInfo;
+    const baseForIpad = local_url || primary_url || state.activeOrigin;
+    const pairParams = new URLSearchParams();
+    if (pin) pairParams.set("pin", pin);
+    if (server_url && server_url !== baseForIpad) pairParams.set("server", server_url);
+    const qStr = pairParams.toString();
+    const pairUrl = qStr ? `${baseForIpad}/?${qStr}` : baseForIpad;
+    const activeBase = state.activeOrigin || baseForIpad;
     const shortcutUrl = pin
-      ? `${primary_url}/api/latest?pin=${encodeURIComponent(pin)}`
-      : `${primary_url}/api/latest`;
+      ? `${activeBase}/api/latest?pin=${encodeURIComponent(pin)}`
+      : `${activeBase}/api/latest`;
     const pushShortcutUrl = pin
-      ? `${primary_url}/api/push?pin=${encodeURIComponent(pin)}`
-      : `${primary_url}/api/push`;
+      ? `${activeBase}/api/push?pin=${encodeURIComponent(pin)}`
+      : `${activeBase}/api/push`;
     el.ipadUrlText.textContent = pairUrl;
     if (el.shortcutUrlText) el.shortcutUrlText.textContent = shortcutUrl;
     if (el.pushShortcutUrlText) el.pushShortcutUrlText.textContent = pushShortcutUrl;
@@ -628,7 +702,7 @@
 
     showToast(`Uploading ${file.name || "file"}…`);
     try {
-      const res = await fetch(`/api/push?${params.toString()}`, {
+      const res = await fetch(apiUrl(`/api/push?${params.toString()}`), {
         method: "POST",
         headers: { "Content-Type": file.type || "application/octet-stream" },
         body: file,
@@ -650,21 +724,103 @@
     el.statusText.textContent = label;
   }
 
+  async function probeEndpoint(origin, timeoutMs = 1800) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(
+        `${origin}/api/info?pin=${encodeURIComponent(state.pin || "")}`,
+        { cache: "no-store", signal: controller.signal }
+      );
+      if (!res.ok) return { reachable: false };
+      const info = await res.json();
+      return { reachable: true, authorized: !!info.authorized, info };
+    } catch {
+      return { reachable: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function getOrderedCandidates() {
+    const list = [];
+    const add = (url, mode) => {
+      const norm = normalizeEndpoint(url);
+      if (!norm) return;
+      if (!list.some((c) => c.origin === norm)) {
+        list.push({ origin: norm, mode });
+      }
+    };
+    // Local PC is ALWAYS tried first; remote server is fallback
+    add(state.localUrl, "local");
+    add(state.serverUrl, "server");
+    if (location.origin && location.origin !== "null") {
+      add(location.origin, isLocalEndpoint(location.origin) ? "local" : "server");
+    }
+    return list;
+  }
+
+  function stopLocalReturnProbe() {
+    clearInterval(state.localProbeTimer);
+    state.localProbeTimer = null;
+  }
+
+  function startLocalReturnProbe() {
+    stopLocalReturnProbe();
+    if (state.activeMode !== "server" || !state.localUrl || state.localUrl === state.activeOrigin) {
+      return;
+    }
+    // Periodically check if Local PC is back in range (e.g. returned to home Wi-Fi)
+    state.localProbeTimer = setInterval(async () => {
+      if (document.visibilityState !== "visible") return;
+      if (state.activeMode !== "server" || !state.localUrl) return;
+      const res = await probeEndpoint(state.localUrl, 1500);
+      if (res.reachable && res.authorized) {
+        stopLocalReturnProbe();
+        showToast("Local PC detected — switching to Local");
+        switchToEndpoint(state.localUrl, "local");
+      }
+    }, 25000);
+  }
+
+  function switchToEndpoint(origin, mode) {
+    state.switchingEndpoint = true;
+    clearTimeout(state.reconnectTimer);
+    clearInterval(state.pingTimer);
+    stopLocalReturnProbe();
+    if (state.ws) {
+      try {
+        state.ws.close();
+      } catch {}
+      state.ws = null;
+    }
+    state.activeOrigin = origin;
+    state.activeMode = mode;
+    state.switchingEndpoint = false;
+    openWebSocketToActive();
+  }
+
   async function connectWebSocket() {
     clearTimeout(state.reconnectTimer);
     clearInterval(state.pingTimer);
+    stopLocalReturnProbe();
 
-    setConnectionStatus("connecting", "Connecting…");
+    const candidates = getOrderedCandidates();
+    const prevMode = state.activeMode;
+    let chosen = null;
 
-    // Pre-check PIN via HTTP so standalone iPad PWAs (which start with empty localStorage)
-    // immediately prompt for the PIN instead of hitting a failed WS handshake.
-    try {
-      const res = await fetch(`/api/info?pin=${encodeURIComponent(state.pin || "")}`, {
-        cache: "no-store",
-      });
-      if (res.ok) {
-        const info = await res.json();
-        if (!info.authorized) {
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      setConnectionStatus(
+        "connecting",
+        cand.mode === "local" ? "Trying Local…" : i > 0 ? "Trying Server…" : "Connecting…"
+      );
+      const timeout = cand.mode === "local" ? 1800 : 3500;
+      const probe = await probeEndpoint(cand.origin, timeout);
+      if (probe.reachable) {
+        if (!probe.authorized) {
+          state.activeOrigin = cand.origin;
+          state.activeMode = cand.mode;
           setConnectionStatus("disconnected", "PIN required");
           el.pinModal.classList.remove("hidden");
           if (state.pin) {
@@ -675,18 +831,44 @@
           el.pinInput.focus();
           return;
         }
+        chosen = cand;
+        if (probe.info) syncEndpointsFromServerInfo(probe.info);
+        break;
       }
-    } catch {
-      // Server temporarily unreachable; fall through to WS / retry
     }
 
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    if (!chosen) {
+      setConnectionStatus("disconnected", "Reconnecting…");
+      state.reconnectTimer = setTimeout(() => {
+        state.reconnectDelay = Math.min(state.reconnectDelay * 1.5, 8000);
+        connectWebSocket();
+      }, state.reconnectDelay);
+      return;
+    }
+
+    state.activeOrigin = chosen.origin;
+    state.activeMode = chosen.mode;
+    if (prevMode !== chosen.mode && candidates.length > 1) {
+      showToast(
+        chosen.mode === "local"
+          ? "Connected to Local PC"
+          : "Local unavailable — switched to Server"
+      );
+    }
+    openWebSocketToActive();
+  }
+
+  function openWebSocketToActive() {
+    clearTimeout(state.reconnectTimer);
+    clearInterval(state.pingTimer);
+
+    const wsBase = wsBaseFromHttp(state.activeOrigin);
     const params = new URLSearchParams({
       pin: state.pin || "",
       device: state.deviceName,
       platform: detected.platform,
     });
-    const wsUrl = `${proto}//${location.host}/ws?${params.toString()}`;
+    const wsUrl = `${wsBase}/ws?${params.toString()}`;
 
     const ws = new WebSocket(wsUrl);
     state.ws = ws;
@@ -694,9 +876,15 @@
 
     ws.addEventListener("open", () => {
       state.reconnectDelay = 1000;
-      setConnectionStatus("connected", "Connected");
+      setConnectionStatus("connected", `${activeModeLabel()} · Connected`);
       el.pinModal.classList.add("hidden");
       el.pinError.classList.add("hidden");
+
+      if (state.activeMode === "server") {
+        startLocalReturnProbe();
+      } else {
+        stopLocalReturnProbe();
+      }
 
       state.pingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -789,7 +977,10 @@
     });
 
     ws.addEventListener("close", (event) => {
+      if (state.ws !== ws) return;
       clearInterval(state.pingTimer);
+      stopLocalReturnProbe();
+      if (state.switchingEndpoint) return;
       if (authRejected || event.code === 4001) {
         setConnectionStatus("disconnected", "PIN required");
         el.pinModal.classList.remove("hidden");
@@ -801,10 +992,13 @@
       }
 
       setConnectionStatus("disconnected", "Reconnecting…");
+      // Fail over quickly (250ms) when an alternate endpoint exists
+      const hasFallback = getOrderedCandidates().length > 1;
+      const delay = hasFallback && state.reconnectDelay <= 1000 ? 250 : state.reconnectDelay;
       state.reconnectTimer = setTimeout(() => {
         state.reconnectDelay = Math.min(state.reconnectDelay * 1.5, 8000);
         connectWebSocket();
-      }, state.reconnectDelay);
+      }, delay);
     });
   }
 
@@ -835,7 +1029,7 @@
 
   el.pushPcBtn.addEventListener("click", async () => {
     try {
-      const res = await fetch(`/api/push-pc-clipboard?pin=${encodeURIComponent(state.pin)}`, {
+      const res = await fetch(apiUrl(`/api/push-pc-clipboard?pin=${encodeURIComponent(state.pin)}`), {
         method: "POST",
       });
       if (!res.ok) {
@@ -980,7 +1174,7 @@
 
   // Clear history
   el.clearHistoryBtn.addEventListener("click", async () => {
-    await fetch(`/api/clear?pin=${encodeURIComponent(state.pin)}`, { method: "POST" });
+    await fetch(apiUrl(`/api/clear?pin=${encodeURIComponent(state.pin)}`), { method: "POST" });
   });
 
   // PIN Form
@@ -1047,7 +1241,7 @@
   });
 
   async function postSettings(patch) {
-    await fetch(`/api/settings?pin=${encodeURIComponent(state.pin)}`, {
+    await fetch(apiUrl(`/api/settings?pin=${encodeURIComponent(state.pin)}`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
@@ -1074,11 +1268,43 @@
     showToast("Device name updated");
   });
 
+  if (el.saveEndpointsBtn) {
+    el.saveEndpointsBtn.addEventListener("click", () => {
+      const localVal = normalizeEndpoint(el.localUrlInput?.value || "");
+      const serverVal = normalizeEndpoint(el.serverUrlInput?.value || "");
+      state.localUrl = localVal;
+      state.serverUrl = serverVal;
+      if (localVal) localStorage.setItem("copypy_local_url", localVal);
+      else localStorage.removeItem("copypy_local_url");
+      if (serverVal) localStorage.setItem("copypy_server_url", serverVal);
+      else localStorage.removeItem("copypy_server_url");
+      showToast("Saved endpoints — reconnecting…");
+      state.reconnectDelay = 1000;
+      if (state.ws) {
+        state.switchingEndpoint = true;
+        try { state.ws.close(); } catch {}
+        state.ws = null;
+        state.switchingEndpoint = false;
+      }
+      connectWebSocket();
+    });
+  }
+
   // Reconnect quickly when iPad wakes from sleep or switches back to the PWA
-  document.addEventListener("visibilitychange", () => {
+  document.addEventListener("visibilitychange", async () => {
     if (document.visibilityState === "visible") {
       if (!state.ws || state.ws.readyState === WebSocket.CLOSED) {
         connectWebSocket();
+      } else if (state.activeMode === "server" && state.localUrl) {
+        const res = await probeEndpoint(state.localUrl, 1500);
+        if (res.reachable && res.authorized) {
+          showToast("Switched back to Local PC");
+          switchToEndpoint(state.localUrl, "local");
+          return;
+        }
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+          state.ws.send(JSON.stringify({ type: "ping" }));
+        }
       } else if (state.ws.readyState === WebSocket.OPEN) {
         state.ws.send(JSON.stringify({ type: "ping" }));
       }
@@ -1091,16 +1317,46 @@
       el.insecureBanner.classList.remove("hidden");
     }
 
-    // Grab ?pin=... from URL if present, save it, and clean the URL bar
+    // Grab ?pin=, ?local=, ?server= from URL if present, save them, and clean the URL bar
     const urlParams = new URLSearchParams(location.search);
     const urlPin = urlParams.get("pin");
+    const urlLocal = urlParams.get("local");
+    const urlServer = urlParams.get("server");
+    let hadParams = false;
+
     if (urlPin !== null) {
       state.pin = urlPin.trim();
       localStorage.setItem("copypy_pin", state.pin);
-      const cleanUrl = location.pathname + location.hash;
-      history.replaceState(null, "", cleanUrl);
+      hadParams = true;
     } else {
       state.pin = localStorage.getItem("copypy_pin") || "";
+    }
+
+    if (urlLocal) {
+      state.localUrl = normalizeEndpoint(urlLocal);
+      localStorage.setItem("copypy_local_url", state.localUrl);
+      hadParams = true;
+    }
+    if (urlServer) {
+      state.serverUrl = normalizeEndpoint(urlServer);
+      localStorage.setItem("copypy_server_url", state.serverUrl);
+      hadParams = true;
+    }
+
+    // Seed whichever slot matches the origin we opened from
+    if (location.origin && location.origin !== "null") {
+      if (isLocalEndpoint(location.origin) && !state.localUrl) {
+        state.localUrl = location.origin;
+        localStorage.setItem("copypy_local_url", state.localUrl);
+      } else if (!isLocalEndpoint(location.origin) && !state.serverUrl) {
+        state.serverUrl = location.origin;
+        localStorage.setItem("copypy_server_url", state.serverUrl);
+      }
+    }
+
+    if (hadParams) {
+      const cleanUrl = location.pathname + location.hash;
+      history.replaceState(null, "", cleanUrl);
     }
 
     renderSettings();
