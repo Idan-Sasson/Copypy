@@ -80,7 +80,24 @@ WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
+WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
+ULW_ALPHA = 0x00000002
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+
+
+class _SIZE(ctypes.Structure):
+    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_byte),
+        ("BlendFlags", ctypes.c_byte),
+        ("SourceConstantAlpha", ctypes.c_byte),
+        ("AlphaFormat", ctypes.c_byte),
+    ]
 
 
 class _GUID(ctypes.Structure):
@@ -137,6 +154,32 @@ if IS_WINDOWS:
     _user32.SetWindowPos.restype = wintypes.BOOL
     _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.GetDC.argtypes = [wintypes.HWND]
+    _user32.GetDC.restype = wintypes.HDC
+    _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _user32.ReleaseDC.restype = ctypes.c_int
+    _user32.UpdateLayeredWindow.argtypes = [
+        wintypes.HWND,
+        wintypes.HDC,
+        ctypes.POINTER(wintypes.POINT),
+        ctypes.POINTER(_SIZE),
+        wintypes.HDC,
+        ctypes.POINTER(wintypes.POINT),
+        wintypes.COLORREF,
+        ctypes.POINTER(_BLENDFUNCTION),
+        wintypes.DWORD,
+    ]
+    _user32.UpdateLayeredWindow.restype = wintypes.BOOL
+
+    _gdi32 = ctypes.WinDLL("gdi32")
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    _gdi32.DeleteDC.restype = wintypes.BOOL
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.DeleteObject.restype = wintypes.BOOL
 
 
 def _hide_window_from_taskbar(target_window: webview.Window) -> None:
@@ -1439,13 +1482,16 @@ def _format_receive_hud_text(item: Dict[str, Any], status: str = "copied") -> Tu
 
 class ReceiveIndicatorHUD:
     """
-    Minimal, click-through, non-activating floating HUD pill shown briefly in the bottom
-    corner (tray side) whenever a clip is received from iPad / another device.
-    Never steals focus, never interrupts typing/fullscreen apps, and makes zero sound.
+    Smooth, per-pixel alpha layered floating HUD pill (UpdateLayeredWindow + 32-bit PArgb)
+    shown briefly at the top-center of whichever monitor the mouse cursor is on whenever a
+    clip arrives from iPad / another device.
+    True anti-aliased rounded corners + soft drop shadow + crisp text on every DPI,
+    100% click-through, never steals focus, and makes zero sound.
     """
 
-    LOGICAL_W = 310
-    LOGICAL_H = 58
+    LOGICAL_W = 304
+    LOGICAL_H = 56
+    SHADOW_PAD = 12
     TARGET_OPACITY = 0.96
 
     def __init__(self) -> None:
@@ -1460,35 +1506,46 @@ class ReceiveIndicatorHUD:
         self._hold_until: float = 0.0
         self._opacity: float = 0.0
         self._scale: float = 1.0
-        self._region_size: Tuple[int, int] = (0, 0)
-        self._target_pos: Tuple[int, int, int, int] = (0, 0, 310, 58)
+        self._target_pos: Tuple[int, int, int, int] = (0, 0, 328, 80)
         self._slide_progress: float = 1.0
-        self._font_cache: Dict[float, Tuple[Any, Any]] = {}
+        self._current_bmp = None
+        self._render_fn = None
+        self._present_fn = None
         self._refs: List[Any] = []
 
     def attach_to_ui_form(self, ui_form) -> None:
-        """Create the hidden HUD Form on the WinForms STA UI thread."""
+        """Create the hidden per-pixel layered HUD Form on the WinForms STA UI thread."""
         if not IS_WINDOWS or ui_form is None:
             return
         self._ui_form = ui_form
 
         from System import Action  # type: ignore
         from System.Drawing import (  # type: ignore
+            Bitmap,
             Color,
             Font,
             FontStyle,
+            Graphics,
             GraphicsUnit,
+            Pen,
             Point,
             RectangleF,
-            Region,
             Size,
             SolidBrush,
             StringFormat,
             StringFormatFlags,
             StringTrimming,
-            Pen,
         )
-        from System.Drawing.Drawing2D import GraphicsPath, SmoothingMode  # type: ignore
+        from System.Drawing.Drawing2D import (  # type: ignore
+            CompositingQuality,
+            GraphicsPath,
+            InterpolationMode,
+            LineCap,
+            LineJoin,
+            PixelOffsetMode,
+            SmoothingMode,
+        )
+        from System.Drawing.Imaging import PixelFormat  # type: ignore
         from System.Drawing.Text import TextRenderingHint  # type: ignore
         from System.Windows.Forms import (  # type: ignore
             Form,
@@ -1499,22 +1556,13 @@ class ReceiveIndicatorHUD:
 
         def _create() -> None:
             try:
-                scale = _get_primary_dpi_scale()
-                pw = int(round(self.LOGICAL_W * scale))
-                ph = int(round(self.LOGICAL_H * scale))
-
                 hud = Form()
                 hud.FormBorderStyle = getattr(FormBorderStyle, "None")
                 hud.ShowInTaskbar = False
-                # Do NOT set hud.TopMost = True (WinForms TopMost setter omits SWP_NOACTIVATE);
-                # instead apply WS_EX_TOPMOST + HWND_TOPMOST via SetWindowPos(..., SWP_NOACTIVATE).
                 hud.StartPosition = FormStartPosition.Manual
-                hud.BackColor = Color.FromArgb(255, 15, 23, 42)
-                hud.Opacity = 0.0
-                hud.Size = Size(pw, ph)
+                hud.Size = Size(1, 1)
                 hud.Location = Point(-10000, -10000)
 
-                # Apply click-through + non-activating + toolwindow + topmost styles AFTER Opacity creates WS_EX_LAYERED
                 hwnd = int(hud.Handle.ToInt64())
                 ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                 new_ex = (
@@ -1523,20 +1571,10 @@ class ReceiveIndicatorHUD:
                     | WS_EX_NOACTIVATE
                     | WS_EX_TRANSPARENT
                     | WS_EX_TOPMOST
+                    | WS_EX_LAYERED
                 )
                 _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
-
-                # Enable double buffering via reflection to eliminate any paint flicker
-                try:
-                    from System.Reflection import BindingFlags  # type: ignore
-
-                    prop = hud.GetType().GetProperty(
-                        "DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic
-                    )
-                    if prop is not None:
-                        prop.SetValue(hud, True, None)
-                except Exception:
-                    pass
+                _user32.ShowWindow(hwnd, SW_HIDE)
 
                 def _rounded_rect_path(x: float, y: float, w: float, h: float, r: float):
                     path = GraphicsPath()
@@ -1548,121 +1586,176 @@ class ReceiveIndicatorHUD:
                     path.CloseFigure()
                     return path
 
-                def _apply_region(w_px: int, h_px: int, sc: float) -> None:
-                    if self._region_size == (w_px, h_px) and abs(self._scale - sc) < 0.01:
-                        return
-                    self._scale = sc
-                    self._region_size = (w_px, h_px)
-                    old_reg = hud.Region
-                    rpath = _rounded_rect_path(0.0, 0.0, float(w_px), float(h_px), 15.0 * sc)
-                    hud.Region = Region(rpath)
-                    rpath.Dispose()
-                    if old_reg is not None:
-                        try:
-                            old_reg.Dispose()
-                        except Exception:
-                            pass
-
-                def _get_fonts(sc: float):
-                    key = round(sc, 2)
-                    pair = self._font_cache.get(key)
-                    if pair is None:
-                        tf = Font("Segoe UI", float(14.0 * sc), FontStyle.Bold, GraphicsUnit.Pixel)
-                        sf_font = Font("Segoe UI", float(12.0 * sc), FontStyle.Regular, GraphicsUnit.Pixel)
-                        pair = (tf, sf_font)
-                        self._font_cache[key] = pair
-                        self._refs.extend([tf, sf_font])
-                    return pair
-
-                self._apply_region_fn = _apply_region
-                _apply_region(pw, ph, scale)
-
-                # High-contrast dark pill with vibrant emerald/blue badge so it pops on both light and dark screens
-                bg_brush = SolidBrush(Color.FromArgb(255, 15, 23, 42))
-                title_brush = SolidBrush(Color.FromArgb(255, 248, 250, 252))
-                sub_brush = SolidBrush(Color.FromArgb(255, 148, 163, 184))
-                green_dot = SolidBrush(Color.FromArgb(255, 16, 185, 129))
-                green_halo = SolidBrush(Color.FromArgb(60, 16, 185, 129))
-                blue_dot = SolidBrush(Color.FromArgb(255, 59, 130, 246))
-                blue_halo = SolidBrush(Color.FromArgb(60, 59, 130, 246))
                 sf = StringFormat()
                 sf.Trimming = StringTrimming.EllipsisCharacter
                 sf.FormatFlags = StringFormatFlags.NoWrap
 
-                def _on_paint(_sender, args) -> None:
-                    sc = self._scale
-                    g = args.Graphics
-                    g.SmoothingMode = SmoothingMode.AntiAlias
-                    g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit
-                    w = float(hud.ClientSize.Width)
-                    h = float(hud.ClientSize.Height)
-                    r = 15.0 * sc
+                def _render_bitmap(sc: float, title: str, subtitle: str, status: str):
+                    """Render a silky-smooth 32-bit premultiplied ARGB pill bitmap with soft shadow."""
+                    pad = int(round(self.SHADOW_PAD * sc))
+                    pill_w = int(round(self.LOGICAL_W * sc))
+                    pill_h = int(round(self.LOGICAL_H * sc))
+                    total_w = pill_w + pad * 2
+                    total_h = pill_h + pad * 2
 
-                    border_path = _rounded_rect_path(1.0, 1.0, w - 2.0, h - 2.0, r)
-                    g.FillPath(bg_brush, border_path)
-                    is_copied = self._status == "copied"
-                    pen_color = Color.FromArgb(230, 16, 185, 129) if is_copied else Color.FromArgb(230, 59, 130, 246)
-                    border_pen = Pen(pen_color, max(1.8, 2.0 * sc))
-                    g.DrawPath(border_pen, border_path)
-                    border_pen.Dispose()
-                    border_path.Dispose()
+                    bmp = Bitmap(total_w, total_h, PixelFormat.Format32bppPArgb)
+                    g = Graphics.FromImage(bmp)
+                    try:
+                        g.Clear(Color.FromArgb(0, 0, 0, 0))
+                        g.SmoothingMode = SmoothingMode.HighQuality
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality
+                        g.CompositingQuality = CompositingQuality.HighQuality
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic
+                        g.TextRenderingHint = TextRenderingHint.AntiAlias
 
-                    # Prominent glowing emerald/blue circle badge with crisp white checkmark
-                    badge_d = 24.0 * sc
-                    halo_d = 34.0 * sc
-                    cx = 26.0 * sc
-                    cy = h / 2.0
-                    g.FillEllipse(
-                        green_halo if is_copied else blue_halo,
-                        cx - halo_d / 2.0,
-                        cy - halo_d / 2.0,
-                        halo_d,
-                        halo_d,
-                    )
-                    g.FillEllipse(
-                        green_dot if is_copied else blue_dot,
-                        cx - badge_d / 2.0,
-                        cy - badge_d / 2.0,
-                        badge_d,
-                        badge_d,
-                    )
-                    check_pen = Pen(Color.FromArgb(255, 255, 255, 255), max(1.8, 2.2 * sc))
-                    if is_copied:
-                        g.DrawLine(check_pen, cx - 5.0 * sc, cy + 0.5 * sc, cx - 1.5 * sc, cy + 4.0 * sc)
-                        g.DrawLine(check_pen, cx - 1.5 * sc, cy + 4.0 * sc, cx + 5.5 * sc, cy - 3.5 * sc)
-                    else:
-                        g.DrawLine(check_pen, cx, cy - 5.0 * sc, cx, cy + 4.5 * sc)
-                        g.DrawLine(check_pen, cx - 4.0 * sc, cy + 1.0 * sc, cx, cy + 5.0 * sc)
-                        g.DrawLine(check_pen, cx + 4.0 * sc, cy + 1.0 * sc, cx, cy + 5.0 * sc)
-                    check_pen.Dispose()
+                        px = float(pad)
+                        py = float(pad)
+                        pw = float(pill_w)
+                        ph = float(pill_h)
+                        rad = 15.0 * sc
 
-                    # Two crisp truncated lines of text scaled for the active monitor's DPI
-                    title_font, sub_font = _get_fonts(sc)
-                    text_x = 48.0 * sc
-                    text_w = max(50.0, w - text_x - (14.0 * sc))
-                    title_rect = RectangleF(text_x, 10.0 * sc, text_w, 20.0 * sc)
-                    sub_rect = RectangleF(text_x, 30.5 * sc, text_w, 18.0 * sc)
-                    g.DrawString(self._title, title_font, title_brush, title_rect, sf)
-                    g.DrawString(self._subtitle, sub_font, sub_brush, sub_rect, sf)
+                        # Soft multi-pass drop shadow (true per-pixel alpha, zero jaggedness!)
+                        for spread, dy, alpha in ((6.0, 4.0, 14), (4.0, 3.0, 22), (2.0, 1.5, 32)):
+                            sp = spread * sc
+                            spath = _rounded_rect_path(
+                                px - sp * 0.5,
+                                py + dy * sc - sp * 0.25,
+                                pw + sp,
+                                ph + sp * 0.65,
+                                rad + sp * 0.35,
+                            )
+                            sbrush = SolidBrush(Color.FromArgb(alpha, 2, 6, 23))
+                            g.FillPath(sbrush, spath)
+                            sbrush.Dispose()
+                            spath.Dispose()
 
-                hud.Paint += _on_paint
-                _user32.ShowWindow(hwnd, SW_HIDE)
+                        # Main deep slate pill body
+                        is_copied = status == "copied"
+                        body_path = _rounded_rect_path(px, py, pw, ph, rad)
+                        bg_brush = SolidBrush(Color.FromArgb(248, 15, 23, 42))
+                        g.FillPath(bg_brush, body_path)
+                        bg_brush.Dispose()
+
+                        # Crisp anti-aliased accent border
+                        border_color = (
+                            Color.FromArgb(225, 16, 185, 129)
+                            if is_copied
+                            else Color.FromArgb(225, 59, 130, 246)
+                        )
+                        border_pen = Pen(border_color, max(1.5, 1.6 * sc))
+                        inset_path = _rounded_rect_path(
+                            px + 0.8 * sc,
+                            py + 0.8 * sc,
+                            pw - 1.6 * sc,
+                            ph - 1.6 * sc,
+                            max(2.0, rad - 0.8 * sc),
+                        )
+                        g.DrawPath(border_pen, inset_path)
+                        border_pen.Dispose()
+                        inset_path.Dispose()
+                        body_path.Dispose()
+
+                        # Glowing circle badge + crisp rounded checkmark / download arrow
+                        badge_d = 24.0 * sc
+                        halo_d = 34.0 * sc
+                        cx = px + 26.0 * sc
+                        cy = py + ph / 2.0
+                        halo_color = (
+                            Color.FromArgb(52, 16, 185, 129)
+                            if is_copied
+                            else Color.FromArgb(52, 59, 130, 246)
+                        )
+                        dot_color = (
+                            Color.FromArgb(255, 16, 185, 129)
+                            if is_copied
+                            else Color.FromArgb(255, 59, 130, 246)
+                        )
+                        hb = SolidBrush(halo_color)
+                        db = SolidBrush(dot_color)
+                        g.FillEllipse(hb, cx - halo_d / 2.0, cy - halo_d / 2.0, halo_d, halo_d)
+                        g.FillEllipse(db, cx - badge_d / 2.0, cy - badge_d / 2.0, badge_d, badge_d)
+                        hb.Dispose()
+                        db.Dispose()
+
+                        icon_pen = Pen(Color.FromArgb(255, 255, 255, 255), max(1.8, 2.2 * sc))
+                        icon_pen.StartCap = LineCap.Round
+                        icon_pen.EndCap = LineCap.Round
+                        icon_pen.LineJoin = LineJoin.Round
+                        if is_copied:
+                            chk = GraphicsPath()
+                            chk.AddLine(cx - 5.0 * sc, cy + 0.3 * sc, cx - 1.4 * sc, cy + 4.0 * sc)
+                            chk.AddLine(cx - 1.4 * sc, cy + 4.0 * sc, cx + 5.4 * sc, cy - 3.6 * sc)
+                            g.DrawPath(icon_pen, chk)
+                            chk.Dispose()
+                        else:
+                            g.DrawLine(icon_pen, cx, cy - 5.0 * sc, cx, cy + 4.2 * sc)
+                            arr = GraphicsPath()
+                            arr.AddLine(cx - 3.8 * sc, cy + 0.8 * sc, cx, cy + 4.6 * sc)
+                            arr.AddLine(cx, cy + 4.6 * sc, cx + 3.8 * sc, cy + 0.8 * sc)
+                            g.DrawPath(icon_pen, arr)
+                            arr.Dispose()
+                        icon_pen.Dispose()
+
+                        # Anti-aliased typography (zero ClearType fringes!)
+                        title_font = Font("Segoe UI", float(13.8 * sc), FontStyle.Bold, GraphicsUnit.Pixel)
+                        sub_font = Font("Segoe UI", float(11.8 * sc), FontStyle.Regular, GraphicsUnit.Pixel)
+                        tb = SolidBrush(Color.FromArgb(255, 248, 250, 252))
+                        sb = SolidBrush(Color.FromArgb(255, 148, 163, 184))
+                        text_x = px + 48.0 * sc
+                        text_w = max(50.0, pw - 48.0 * sc - 14.0 * sc)
+                        g.DrawString(title, title_font, tb, RectangleF(text_x, py + 9.5 * sc, text_w, 20.0 * sc), sf)
+                        g.DrawString(subtitle, sub_font, sb, RectangleF(text_x, py + 29.5 * sc, text_w, 18.0 * sc), sf)
+                        tb.Dispose()
+                        sb.Dispose()
+                        title_font.Dispose()
+                        sub_font.Dispose()
+                    finally:
+                        g.Dispose()
+                    return bmp
+
+                def _present_layered(bmp, x: int, y: int, opacity: float) -> None:
+                    """Push 32-bit premultiplied ARGB bitmap directly to Windows DWM via UpdateLayeredWindow."""
+                    if bmp is None or not hwnd:
+                        return
+                    alpha = max(0, min(255, int(round(opacity * 255.0))))
+                    screen_dc = _user32.GetDC(None)
+                    mem_dc = _gdi32.CreateCompatibleDC(screen_dc)
+                    hbitmap = int(bmp.GetHbitmap(Color.FromArgb(0, 0, 0, 0)).ToInt64())
+                    old_obj = _gdi32.SelectObject(mem_dc, hbitmap)
+                    try:
+                        pt_dst = wintypes.POINT(int(x), int(y))
+                        sz = _SIZE(int(bmp.Width), int(bmp.Height))
+                        pt_src = wintypes.POINT(0, 0)
+                        blend = _BLENDFUNCTION(AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA)
+                        _user32.UpdateLayeredWindow(
+                            hwnd,
+                            screen_dc,
+                            ctypes.byref(pt_dst),
+                            ctypes.byref(sz),
+                            mem_dc,
+                            ctypes.byref(pt_src),
+                            0,
+                            ctypes.byref(blend),
+                            ULW_ALPHA,
+                        )
+                    finally:
+                        _gdi32.SelectObject(mem_dc, old_obj)
+                        _gdi32.DeleteObject(hbitmap)
+                        _gdi32.DeleteDC(mem_dc)
+                        _user32.ReleaseDC(None, screen_dc)
 
                 anim_timer = Timer()
-                anim_timer.Interval = 18  # ~55 fps smooth slide + fade
+                anim_timer.Interval = 16  # ~60 fps silky slide + fade
 
                 def _on_tick(_s, _e) -> None:
                     now = time.monotonic()
+                    tx, ty, tw, th = self._target_pos
                     if self._phase == "fade_in":
                         self._opacity = min(self.TARGET_OPACITY, self._opacity + 0.14)
                         self._slide_progress = min(1.0, self._slide_progress + 0.18)
-                        hud.Opacity = self._opacity
-                        tx, ty, tw, th = self._target_pos
                         ease = 1.0 - (1.0 - self._slide_progress) ** 2
                         offset_y = int(round((1.0 - ease) * (-16.0 * self._scale)))
-                        _user32.SetWindowPos(
-                            hwnd, HWND_TOPMOST, tx, ty + offset_y, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW
-                        )
+                        _present_layered(self._current_bmp, tx, ty + offset_y, self._opacity)
                         if self._opacity >= self.TARGET_OPACITY and self._slide_progress >= 1.0:
                             self._phase = "hold"
                     elif self._phase == "hold":
@@ -1670,7 +1763,7 @@ class ReceiveIndicatorHUD:
                             self._phase = "fade_out"
                     elif self._phase == "fade_out":
                         self._opacity = max(0.0, self._opacity - 0.07)
-                        hud.Opacity = self._opacity
+                        _present_layered(self._current_bmp, tx, ty, self._opacity)
                         if self._opacity <= 0.0:
                             self._phase = "hidden"
                             anim_timer.Stop()
@@ -1683,24 +1776,9 @@ class ReceiveIndicatorHUD:
                 self._hud = hud
                 self._hud_hwnd = hwnd
                 self._anim_timer = anim_timer
-                self._refs.extend(
-                    [
-                        hud,
-                        anim_timer,
-                        _on_paint,
-                        _on_tick,
-                        _apply_region,
-                        _get_fonts,
-                        bg_brush,
-                        title_brush,
-                        sub_brush,
-                        green_dot,
-                        green_halo,
-                        blue_dot,
-                        blue_halo,
-                        sf,
-                    ]
-                )
+                self._render_fn = _render_bitmap
+                self._present_fn = _present_layered
+                self._refs.extend([hud, anim_timer, _on_tick, _render_bitmap, _present_layered, sf])
             except Exception:
                 _log(traceback.format_exc())
 
@@ -1710,7 +1788,7 @@ class ReceiveIndicatorHUD:
             _create()
 
     def show_clip(self, item: Dict[str, Any], status: str = "copied") -> None:
-        """Thread-safe: display or update the subtle indicator pill without stealing focus."""
+        """Thread-safe: display or update the silky anti-aliased indicator pill without stealing focus."""
         if not IS_WINDOWS or self._ui_form is None or self._hud is None or not self._hud_hwnd:
             return
         title, subtitle = _format_receive_hud_text(item, status=status)
@@ -1720,7 +1798,7 @@ class ReceiveIndicatorHUD:
 
         def _show() -> None:
             try:
-                if self._hud is None or self._hud.IsDisposed or not self._hud_hwnd:
+                if self._hud is None or self._hud.IsDisposed or not self._hud_hwnd or self._render_fn is None:
                     return
                 self._title = title
                 self._subtitle = subtitle
@@ -1737,20 +1815,26 @@ class ReceiveIndicatorHUD:
                     w_left, w_top, w_right, _w_bottom = _get_primary_work_area()
                     scale = _get_primary_dpi_scale()
 
-                pw = int(round(self.LOGICAL_W * scale))
-                ph = int(round(self.LOGICAL_H * scale))
-                if hasattr(self, "_apply_region_fn"):
-                    self._apply_region_fn(pw, ph, scale)
+                self._scale = scale
+                new_bmp = self._render_fn(scale, title, subtitle, status)
+                old_bmp = self._current_bmp
+                self._current_bmp = new_bmp
+                if old_bmp is not None:
+                    try:
+                        old_bmp.Dispose()
+                    except Exception:
+                        pass
 
+                tw, th = int(new_bmp.Width), int(new_bmp.Height)
+                pad = int(round(self.SHADOW_PAD * scale))
                 top_margin = max(14, int(round(18 * scale)))
-                px = w_left + max(0, (w_right - w_left - pw) // 2)
-                py = w_top + top_margin
-                self._target_pos = (px, py, pw, ph)
+                px = w_left + max(0, (w_right - w_left - tw) // 2)
+                py = w_top + top_margin - pad
+                self._target_pos = (px, py, tw, th)
 
                 if self._phase == "hidden":
                     self._opacity = 0.0
                     self._slide_progress = 0.0
-                    self._hud.Opacity = 0.0
                     self._phase = "fade_in"
                     start_y = py - int(round(16.0 * scale))
                 elif self._phase == "fade_out":
@@ -1761,16 +1845,17 @@ class ReceiveIndicatorHUD:
                     self._slide_progress = 1.0
                     start_y = py
 
+                if self._present_fn is not None:
+                    self._present_fn(self._current_bmp, px, start_y, max(0.05, self._opacity))
                 _user32.SetWindowPos(
                     self._hud_hwnd,
                     HWND_TOPMOST,
                     px,
                     start_y,
-                    pw,
-                    ph,
+                    tw,
+                    th,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 )
-                self._hud.Invalidate()
                 if self._anim_timer is not None:
                     self._anim_timer.Start()
             except Exception:
@@ -1796,6 +1881,12 @@ class ReceiveIndicatorHUD:
                     self._anim_timer.Stop()
                     self._anim_timer.Dispose()
                     self._anim_timer = None
+                if self._current_bmp is not None:
+                    try:
+                        self._current_bmp.Dispose()
+                    except Exception:
+                        pass
+                    self._current_bmp = None
                 if self._hud is not None:
                     self._hud.Dispose()
                     self._hud = None
