@@ -875,6 +875,38 @@ async def clear_history(request: Request, pin: Optional[str] = Query(default=Non
     return {"ok": True}
 
 
+@app.post("/api/push-to-hub/{clip_id}")
+async def push_clip_to_hub(request: Request, clip_id: str, pin: Optional[str] = Query(default=None)):
+    """Force-send a specific local clip to the remote homeserver hub (bypassing local-direct skip)."""
+    _require_auth(request, pin)
+    if not state.remote_hub_url or state.remote_forward_clip is None:
+        raise HTTPException(status_code=400, detail="No fallback homeserver hub configured")
+    if not state.remote_connected:
+        raise HTTPException(status_code=503, detail="Homeserver hub is currently offline")
+    item = next((it for it in list(state.history) if it.get("id") == clip_id), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Clip not found")
+
+    disk_path: Optional[Path] = None
+    if item.get("stored_on_disk") or not item.get("content"):
+        candidate = _clip_disk_path(str(clip_id))
+        if candidate.is_file():
+            disk_path = candidate
+
+    ok = await state.remote_forward_clip(
+        kind=str(item.get("kind") or "text"),
+        content=str(item.get("content") or ""),
+        source=str(item.get("source") or f"{state.hostname} (PC)"),
+        filename=item.get("filename"),
+        mime_type=item.get("mime_type"),
+        disk_path=disk_path,
+        clip_id=str(clip_id),
+    )
+    if not ok:
+        raise HTTPException(status_code=502, detail="Failed to send clip to homeserver hub")
+    return {"ok": True, "id": clip_id}
+
+
 def _build_content_disposition(disp: str, filename: str, fallback: str) -> str:
     """Build an RFC 5987 Content-Disposition header safe for non-ASCII filenames (e.g. Hebrew)."""
     clean = filename.replace('"', "").replace("\r", "").replace("\n", "").strip()

@@ -65,6 +65,7 @@
     latestCopyBtn: document.getElementById("latestCopyBtn"),
     latestOpenBtn: document.getElementById("latestOpenBtn"),
     latestSaveBtn: document.getElementById("latestSaveBtn"),
+    latestHubBtn: document.getElementById("latestHubBtn"),
     historyCount: document.getElementById("historyCount"),
     historyList: document.getElementById("historyList"),
     clearBtn: document.getElementById("clearBtn"),
@@ -249,6 +250,32 @@
     return state.history[0];
   }
 
+  async function pushItemToHub(item) {
+    if (!item) return;
+    showToast("Sending to hub…");
+    try {
+      const res = await fetch(
+        `/api/push-to-hub/${encodeURIComponent(item.id)}?pin=${encodeURIComponent(state.pin)}`,
+        { method: "POST" }
+      );
+      if (res.ok) {
+        showToast("Sent to homeserver hub!");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || "Failed to send to hub");
+      }
+    } catch {
+      showToast("Failed to send to hub");
+    }
+  }
+
+  function updateHubBtnVisibility() {
+    if (!el.latestHubBtn) return;
+    const item = getSelectedItem();
+    const canPush = !!(item && state.serverInfo?.hybrid_mode && state.serverInfo?.remote_connected);
+    el.latestHubBtn.classList.toggle("hidden", !canPush);
+  }
+
   function renderLatest() {
     const item = getSelectedItem();
     if (!item) {
@@ -259,6 +286,7 @@
       el.latestCopyBtn.classList.add("hidden");
       el.latestOpenBtn.classList.add("hidden");
       el.latestSaveBtn.classList.add("hidden");
+      updateHubBtnVisibility();
       return;
     }
 
@@ -321,6 +349,7 @@
       el.latestOpenBtn.classList.remove("hidden");
       el.latestSaveBtn.classList.remove("hidden");
     }
+    updateHubBtnVisibility();
   }
 
   function renderHistory() {
@@ -520,6 +549,7 @@
       if (cert_url) el.certUrlCode.textContent = cert_url;
     }
     renderStatusBadge();
+    updateHubBtnVisibility();
   }
 
   function sendClip(kind, content, filename = null, mimeType = null) {
@@ -800,6 +830,9 @@
   el.latestCopyBtn.addEventListener("click", () => copyItem(getSelectedItem()));
   el.latestOpenBtn.addEventListener("click", () => openItem(getSelectedItem()));
   el.latestSaveBtn.addEventListener("click", () => saveItem(getSelectedItem()));
+  if (el.latestHubBtn) {
+    el.latestHubBtn.addEventListener("click", () => pushItemToHub(getSelectedItem()));
+  }
 
   el.clearBtn.addEventListener("click", async () => {
     await fetch(`/api/clear?pin=${encodeURIComponent(state.pin)}`, { method: "POST" });
