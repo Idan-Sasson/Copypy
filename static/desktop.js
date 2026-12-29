@@ -39,6 +39,11 @@
     ipadUrlCode: document.getElementById("ipadUrlCode"),
     getShortcutCode: document.getElementById("getShortcutCode"),
     pushShortcutCode: document.getElementById("pushShortcutCode"),
+    fallbackShortcutsRow: document.getElementById("fallbackShortcutsRow"),
+    getServerShortcutCode: document.getElementById("getServerShortcutCode"),
+    pushServerShortcutCode: document.getElementById("pushServerShortcutCode"),
+    copyGetServerShortcutBtn: document.getElementById("copyGetServerShortcutBtn"),
+    copyPushServerShortcutBtn: document.getElementById("copyPushServerShortcutBtn"),
     certRow: document.getElementById("certRow"),
     certUrlCode: document.getElementById("certUrlCode"),
     copyIpadUrlBtn: document.getElementById("copyIpadUrlBtn"),
@@ -410,9 +415,13 @@
     const info = state.serverInfo;
     el.statusBadge.className = "mini-status connected";
     if (info && info.hybrid_mode) {
-      el.statusText.textContent = info.remote_connected
-        ? `Local + Hub · ${count}`
-        : `Local · Hub offline`;
+      if (info.local_peer_active && !info.remote_peer_active) {
+        el.statusText.textContent = `Local Direct · ${count}`;
+      } else {
+        el.statusText.textContent = info.remote_connected
+          ? `Local + Hub · ${count}`
+          : `Local · Hub offline`;
+      }
     } else if (info && info.remote_hub_url && !info.local_server_active) {
       el.statusBadge.className = info.remote_connected ? "mini-status connected" : "mini-status connecting";
       el.statusText.textContent = info.remote_connected
@@ -464,6 +473,14 @@
     el.ipadUrlCode.textContent = `${baseUrl}/${pairQ}`;
     el.getShortcutCode.textContent = `${baseUrl}/api/latest${pinQ}`;
     el.pushShortcutCode.textContent = `${baseUrl}/api/push${pinQ}`;
+
+    if (el.fallbackShortcutsRow && server_url && server_url !== baseUrl) {
+      el.fallbackShortcutsRow.classList.remove("hidden");
+      if (el.getServerShortcutCode) el.getServerShortcutCode.textContent = `${server_url}/api/latest${pinQ}`;
+      if (el.pushServerShortcutCode) el.pushServerShortcutCode.textContent = `${server_url}/api/push${pinQ}`;
+    } else if (el.fallbackShortcutsRow) {
+      el.fallbackShortcutsRow.classList.add("hidden");
+    }
 
     if (hybrid_mode) {
       el.ipadUrlLabel.textContent = "⚡ iPad URL (Local default + Server fallback)";
@@ -697,8 +714,14 @@
   });
 
   el.copyIpadUrlBtn.addEventListener("click", () => copyText(el.ipadUrlCode.textContent, "iPad URL copied!"));
-  el.copyGetShortcutBtn.addEventListener("click", () => copyText(el.getShortcutCode.textContent, "GET Shortcut URL copied!"));
-  el.copyPushShortcutBtn.addEventListener("click", () => copyText(el.pushShortcutCode.textContent, "POST Shortcut URL copied!"));
+  el.copyGetShortcutBtn.addEventListener("click", () => copyText(el.getShortcutCode.textContent, "Local GET Shortcut URL copied!"));
+  el.copyPushShortcutBtn.addEventListener("click", () => copyText(el.pushShortcutCode.textContent, "Local POST Shortcut URL copied!"));
+  if (el.copyGetServerShortcutBtn) {
+    el.copyGetServerShortcutBtn.addEventListener("click", () => copyText(el.getServerShortcutCode.textContent, "Fallback GET Shortcut URL copied!"));
+  }
+  if (el.copyPushServerShortcutBtn) {
+    el.copyPushServerShortcutBtn.addEventListener("click", () => copyText(el.pushServerShortcutCode.textContent, "Fallback POST Shortcut URL copied!"));
+  }
   el.copyCertUrlBtn.addEventListener("click", () => copyText(el.certUrlCode.textContent, "Cert URL copied!"));
   if (el.enableFunnelBtn) {
     el.enableFunnelBtn.addEventListener("click", () => {

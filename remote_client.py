@@ -268,6 +268,9 @@ class RemoteHubBridge:
                             await state.broadcast(
                                 {"type": "devices", "devices": state.device_list()}
                             )
+                            await state.broadcast(
+                                {"type": "server_info", "server_info": state.server_info_payload()}
+                            )
                         elif mtype == "cleared":
                             state.clear_all_history()
                             await state.broadcast({"type": "cleared"})

@@ -202,6 +202,7 @@ class ServerState:
         self.on_remote_clip_received: Optional[Any] = None
         self.local_server_active: bool = False
         self.known_peer_lan_url: Optional[str] = None
+        self._last_local_lan_hit: float = 0.0
         self.local_ips: List[str] = get_local_ips()
         self.hostname: str = socket.gethostname()
         self.history: Deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY)
@@ -283,6 +284,41 @@ class ServerState:
             "pc_auto_copy_from_remote": self.pc_auto_copy_from_remote,
         }
 
+    def note_local_lan_activity(self, request: Request) -> None:
+        """Record when a LAN device (e.g. iPad Shortcut on home Wi-Fi) talks directly to this PC."""
+        if not _is_direct_localhost(request) and not request.headers.get("tailscale-funnel-request"):
+            self._last_local_lan_hit = time.monotonic()
+
+    def has_local_peer(self) -> bool:
+        """True if an iPad/device is connected directly over LAN WS or recently used a local LAN shortcut."""
+        for info in self.clients.values():
+            if info.get("name") != "PC App":
+                return True
+        return bool(self._last_local_lan_hit and (time.monotonic() - self._last_local_lan_hit) < 300.0)
+
+    def has_remote_only_peer(self) -> bool:
+        """True if another device (besides this PC) is currently connected via the remote homeserver hub."""
+        if not (self.remote_hub_url and self.remote_connected and self.remote_devices):
+            return False
+        for dev in self.remote_devices:
+            if dev.get("id") and dev.get("id") != self.remote_self_id:
+                return True
+        return False
+
+    def should_forward_to_hub(self) -> bool:
+        """
+        Keep traffic 100% local whenever a local LAN peer is active and no remote-only
+        device is connected to the homeserver. Only mirror to the homeserver when a remote
+        device needs it (or no local peer is active, e.g. for away-from-home 5G Shortcuts).
+        """
+        if not (self.remote_hub_url and self.remote_connected and self.remote_forward_clip is not None):
+            return False
+        if self.has_remote_only_peer():
+            return True
+        if self.has_local_peer():
+            return False
+        return True
+
     def server_info_payload(self) -> Dict[str, Any]:
         return {
             "primary_url": self.primary_url(),
@@ -291,6 +327,8 @@ class ServerState:
             "lan_url": self.lan_url(),
             "public_url": self.public_url,
             "local_server_active": self.local_server_active or self.https_enabled,
+            "local_peer_active": self.has_local_peer(),
+            "remote_peer_active": self.has_remote_only_peer(),
             "hybrid_mode": bool((self.local_server_active or self.https_enabled) and self.remote_hub_url),
             "funnel_active": self.funnel_active,
             "funnel_enable_url": self.funnel_enable_url,
@@ -477,8 +515,9 @@ class ServerState:
 
         await self.broadcast({"type": "clip", "item": item, "sender_id": sender_id})
 
-        # In hybrid mode, also mirror clips to the remote homeserver asynchronously whenever connected
-        if self.remote_hub_url and self.remote_connected and self.remote_forward_clip is not None:
+        # Send 100% locally whenever a local LAN peer is active and no remote-only device is on the hub.
+        # Only mirror to the remote homeserver when needed for remote/5G fallback devices!
+        if self.should_forward_to_hub():
             async def _bg_forward() -> None:
                 try:
                     await self.remote_forward_clip(
@@ -897,6 +936,7 @@ async def get_latest_clip(request: Request, pin: Optional[str] = Query(default=N
     Designed for Apple Shortcuts: 'Get Contents of URL' -> 'Copy to Clipboard'.
     """
     _require_auth(request, pin)
+    state.note_local_lan_activity(request)
 
     item = state.history[0] if state.history else None
 
@@ -955,6 +995,7 @@ async def push_from_shortcut(
     via streaming HTTP POST (used by Apple Shortcuts, PWA drag-drop, and PC clients).
     """
     _require_auth(request, pin)
+    state.note_local_lan_activity(request)
 
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     tmp_path = UPLOADS_DIR / f"tmp-{uuid.uuid4().hex[:12]}.bin"
@@ -1169,6 +1210,7 @@ async def websocket_endpoint(
             )
         )
         await state.broadcast({"type": "devices", "devices": state.device_list()}, exclude_id=client_id)
+        await state.broadcast({"type": "server_info", "server_info": state.server_info_payload()}, exclude_id=client_id)
 
         while True:
             raw = await websocket.receive_text()
@@ -1212,6 +1254,7 @@ async def websocket_endpoint(
     finally:
         state.clients.pop(client_id, None)
         await state.broadcast({"type": "devices", "devices": state.device_list()})
+        await state.broadcast({"type": "server_info", "server_info": state.server_info_payload()})
 
 
 def _start_http_cert_helper(http_port: int, https_port: int) -> Optional[HTTPServer]:

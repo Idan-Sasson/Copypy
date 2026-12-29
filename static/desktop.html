@@ -44,17 +44,28 @@
         </div>
       </div>
       <div class="drawer-row">
-        <span class="drawer-label">PC → iPad Shortcut (GET)</span>
+        <span class="drawer-label">PC → iPad Shortcut (Local GET)</span>
         <div class="drawer-copy">
           <code id="getShortcutCode">—</code>
           <button id="copyGetShortcutBtn" class="mini-btn">Copy</button>
         </div>
       </div>
       <div class="drawer-row">
-        <span class="drawer-label">iPad → PC Shortcut (POST)</span>
+        <span class="drawer-label">iPad → PC Shortcut (Local POST)</span>
         <div class="drawer-copy">
           <code id="pushShortcutCode">—</code>
           <button id="copyPushShortcutBtn" class="mini-btn">Copy</button>
+        </div>
+      </div>
+      <div class="drawer-row hidden" id="fallbackShortcutsRow">
+        <span class="drawer-label">Fallback Server Shortcuts (5G / Away)</span>
+        <div class="drawer-copy" style="margin-bottom:4px;">
+          <code id="getServerShortcutCode">—</code>
+          <button id="copyGetServerShortcutBtn" class="mini-btn">GET</button>
+        </div>
+        <div class="drawer-copy">
+          <code id="pushServerShortcutCode">—</code>
+          <button id="copyPushServerShortcutBtn" class="mini-btn">POST</button>
         </div>
       </div>
       <div class="drawer-row" id="certRow">
