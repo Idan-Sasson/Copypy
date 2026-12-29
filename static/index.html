@@ -7,9 +7,9 @@
 
   <!-- PWA & iPadOS Safari Meta -->
   <link rel="manifest" href="/manifest.json" />
-  <meta name="theme-color" content="#0b1020" />
+  <meta name="theme-color" content="#f5f6fa" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Copypy" />
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png" />
@@ -32,12 +32,16 @@
       </div>
 
       <div class="topbar-actions">
+        <button id="themeBtn" class="btn btn-icon-only" title="Switch Light / Dark theme" aria-label="Toggle theme">
+          <svg class="ico ico-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg class="ico ico-sun hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
         <button id="connectBtn" class="btn btn-secondary" title="Connect iPad or another device">
-          <span class="btn-icon">📱</span>
-          <span class="btn-label">Connect iPad</span>
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          <span class="btn-label">Connect</span>
         </button>
         <button id="settingsBtn" class="btn btn-icon-only" title="Sync Settings" aria-label="Sync Settings">
-          ⚙️
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
       </div>
     </header>
@@ -77,19 +81,19 @@
 
         <div class="hero-actions" id="heroActions">
           <button id="heroCopyBtn" class="btn btn-primary btn-lg" disabled>
-            📋 Copy to This Device
+            Copy to This Device
           </button>
           <a id="heroOpenBtn" class="btn btn-primary btn-lg hidden" target="_blank" rel="noopener">
-            📄 Open PDF
+            Open PDF
           </a>
           <button id="heroShareBtn" class="btn btn-accent hidden">
-            📤 Share PDF
+            Share
           </button>
           <a id="heroDownloadBtn" class="btn btn-secondary hidden" download="copypy-file">
-            ⬇️ Save File
+            Save File
           </a>
           <button id="pushPcBtn" class="btn btn-secondary hidden" title="Grab current Windows PC clipboard now">
-            💻 Pull PC Clipboard
+            Pull PC Clipboard
           </button>
         </div>
       </section>
@@ -105,10 +109,12 @@
 
           <div class="send-quick-row">
             <button id="pasteAndSendBtn" class="btn btn-primary">
-              ⚡ Paste &amp; Send
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="4" rx="1"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2"/></svg>
+              <span>Paste &amp; Send</span>
             </button>
             <label class="btn btn-secondary file-btn">
-              📎 Send File
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              <span>Send File</span>
               <input type="file" id="imageInput" hidden />
             </label>
           </div>

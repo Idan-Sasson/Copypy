@@ -26,6 +26,7 @@
   const el = {
     statusBadge: document.getElementById("statusBadge"),
     statusText: document.getElementById("statusText"),
+    themeBtn: document.getElementById("themeBtn"),
     undockBtn: document.getElementById("undockBtn"),
     pinBtn: document.getElementById("pinBtn"),
     ipadBtn: document.getElementById("ipadBtn"),
@@ -75,6 +76,24 @@
     dropOverlay: document.getElementById("dropOverlay"),
     toast: document.getElementById("toast"),
   };
+
+  const SVG_ICONS = {
+    pdf: `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`,
+    zip: `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>`,
+    file: `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
+    text: `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/></svg>`,
+  };
+
+  function applyTheme(theme) {
+    const t = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = t;
+    localStorage.setItem("copypy_theme", t);
+    if (el.themeBtn) {
+      el.themeBtn.querySelector(".ico-moon")?.classList.toggle("hidden", t === "dark");
+      el.themeBtn.querySelector(".ico-sun")?.classList.toggle("hidden", t !== "dark");
+    }
+  }
+  applyTheme(localStorage.getItem("copypy_theme") || "light");
 
   let toastTimer = null;
   function showToast(msg) {
@@ -327,8 +346,9 @@
       const wrap = document.createElement("div");
       wrap.className = "latest-file";
       const icon = document.createElement("div");
-      icon.className = "latest-file-icon";
-      icon.textContent = item.kind === "pdf" ? "📄" : isZip ? "🗜️" : "📎";
+      const badgeKind = item.kind === "pdf" ? "pdf" : isZip ? "zip" : "file";
+      icon.className = `file-badge ${badgeKind}`;
+      icon.innerHTML = SVG_ICONS[badgeKind];
       const info = document.createElement("div");
       const name = document.createElement("div");
       name.className = "latest-file-name";
@@ -378,8 +398,9 @@
           (item.filename && item.filename.toLowerCase().endsWith(".zip")) ||
           (item.mime_type && item.mime_type.includes("zip"));
         const icon = document.createElement("div");
-        icon.className = "h-icon";
-        icon.textContent = item.kind === "pdf" ? "📄" : isZip ? "🗜️" : item.kind === "file" ? "📎" : "📝";
+        const badgeKind = item.kind === "pdf" ? "pdf" : isZip ? "zip" : item.kind === "file" ? "file" : "text";
+        icon.className = `h-icon file-badge ${badgeKind}`;
+        icon.innerHTML = SVG_ICONS[badgeKind];
         row.appendChild(icon);
       }
 
@@ -703,10 +724,16 @@
   }
 
   // --- Controls ---
+  if (el.themeBtn) {
+    el.themeBtn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      applyTheme(next);
+    });
+  }
+
   if (appMode === "tray") {
     el.undockBtn.classList.remove("hidden");
     el.pinBtn.classList.add("hidden");
-    el.trayBtn.textContent = "✕";
     el.trayBtn.title = "Hide tray popup";
   }
 

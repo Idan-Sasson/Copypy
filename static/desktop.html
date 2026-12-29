@@ -9,7 +9,7 @@
 </head>
 <body>
   <div class="mini-shell">
-    <!-- Slim Header -->
+    <!-- Clean Header -->
     <header class="mini-header">
       <div class="mini-brand">
         <img src="/static/icons/icon-192.png" alt="Copypy" class="mini-logo" />
@@ -23,18 +23,30 @@
       </div>
 
       <div class="mini-header-actions">
-        <button id="undockBtn" class="icon-btn hidden" title="Pop out into a movable window">🗗</button>
-        <button id="pinBtn" class="icon-btn" title="Pin window always on top">📌</button>
-        <button id="ipadBtn" class="icon-btn" title="iPad link, PIN & Shortcuts">📱</button>
-        <button id="trayBtn" class="icon-btn" title="Hide to system tray">🗕</button>
+        <button id="themeBtn" class="icon-btn" title="Switch Light / Dark theme" aria-label="Toggle theme">
+          <svg class="ico ico-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg class="ico ico-sun hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
+        <button id="undockBtn" class="icon-btn hidden" title="Pop out into a movable window" aria-label="Pop out">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+        </button>
+        <button id="pinBtn" class="icon-btn" title="Pin window always on top" aria-label="Pin on top">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+        </button>
+        <button id="ipadBtn" class="icon-btn" title="iPad link, Key & Shortcuts" aria-label="Connect iPad">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+        </button>
+        <button id="trayBtn" class="icon-btn" title="Hide to system tray" aria-label="Hide">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
     </header>
 
     <!-- Collapsible iPad Connect Drawer -->
     <section id="ipadDrawer" class="drawer hidden">
       <div id="funnelBanner" class="drawer-row hidden">
-        <span id="funnelStatusLabel" class="drawer-label">🌐 Any Internet</span>
-        <button id="enableFunnelBtn" class="mini-btn primary hidden">Enable Tailscale Funnel (1-click)</button>
+        <span id="funnelStatusLabel" class="drawer-label">Any Internet Access</span>
+        <button id="enableFunnelBtn" class="mini-btn primary hidden">Enable Tailscale Funnel</button>
       </div>
       <div class="drawer-row">
         <span class="drawer-label"><span id="ipadUrlLabel">iPad URL</span> <strong id="pinChip" class="pin-chip">KEY ----</strong></span>
@@ -76,7 +88,7 @@
         </div>
       </div>
       <div class="drawer-row hub-config-row">
-        <span class="drawer-label">🏠 Fallback Server Hub <span id="hubStateLabel" class="hub-state"></span></span>
+        <span class="drawer-label">Fallback Server Hub <span id="hubStateLabel" class="hub-state"></span></span>
         <div class="hub-inputs">
           <input id="hubUrlInput" type="text" placeholder="https://homeserver... (blank = local only)" autocomplete="off" />
           <input id="hubPinInput" type="text" placeholder="Key" autocomplete="off" class="hub-pin-input" />
@@ -86,45 +98,57 @@
       <div id="devicesChips" class="devices-chips"></div>
     </section>
 
-    <!-- Quick Send & Drop Bar -->
+    <!-- Composer + Quick Actions -->
     <section class="quick-bar">
-      <div class="quick-input-row">
-        <input id="textInput" type="text" placeholder="Type, paste, or drop any file here…" autocomplete="off" />
-        <button id="sendBtn" class="mini-btn primary">Send</button>
+      <div class="composer-pill">
+        <input id="textInput" type="text" placeholder="Type, paste, or drop any file…" autocomplete="off" />
+        <button id="sendBtn" class="send-icon-btn" title="Send text" aria-label="Send">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+        </button>
       </div>
       <div class="quick-pills">
-        <button id="pasteBtn" class="pill-btn">⚡ Paste</button>
+        <button id="pasteBtn" class="pill-btn">
+          <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="4" rx="1"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2"/></svg>
+          <span>Paste</span>
+        </button>
         <label class="pill-btn">
-          📎 File
+          <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+          <span>File</span>
           <input id="fileInput" type="file" hidden />
         </label>
-        <button id="pullPcBtn" class="pill-btn" title="Push current Windows clipboard to iPad">💻 Pull PC</button>
+        <button id="pullPcBtn" class="pill-btn" title="Push current Windows clipboard to iPad">
+          <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>Pull PC</span>
+        </button>
       </div>
     </section>
 
     <!-- Latest Synced Clip -->
-    <section class="latest-card">
+    <section class="card latest-card">
       <div class="section-head">
-        <div>
-          <span class="section-label">LATEST</span>
+        <div class="section-title-group">
+          <span class="section-label">Latest</span>
           <span id="latestMeta" class="section-meta">Waiting for clipboard…</span>
         </div>
         <div class="latest-btns">
           <button id="latestCopyBtn" class="mini-btn primary hidden">Copy</button>
-          <button id="latestOpenBtn" class="mini-btn primary hidden">Open</button>
-          <button id="latestSaveBtn" class="mini-btn hidden">Save</button>
-          <button id="latestHubBtn" class="mini-btn hidden" title="Force-send this clip to your homeserver hub">☁️ Hub</button>
+          <button id="latestOpenBtn" class="mini-btn icon-chip hidden" title="Open in default app" aria-label="Open">
+            <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          </button>
+          <button id="latestSaveBtn" class="mini-btn icon-chip hidden" title="Save As…" aria-label="Save">
+            <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          </button>
         </div>
       </div>
       <div id="latestBody" class="latest-body empty">
-        <span>Copy anything on PC (<code>Ctrl+C</code> / <code>Win+Shift+S</code>) or drop a file anywhere here.</span>
+        <span>Copy anything (<code>Ctrl+C</code> / <code>Win+Shift+S</code>) or drop a file anywhere here.</span>
       </div>
     </section>
 
     <!-- Recent History -->
-    <section class="history-section">
+    <section class="card history-section">
       <div class="section-head">
-        <span class="section-label">HISTORY (<span id="historyCount">0</span>)</span>
+        <span class="section-label">History <span id="historyCount" class="count-pill">0</span></span>
         <button id="clearBtn" class="text-btn">Clear</button>
       </div>
       <div id="historyList" class="history-list">
@@ -134,22 +158,29 @@
 
     <!-- Slim Footer Controls -->
     <footer class="mini-footer">
-      <button id="watchToggleBtn" class="toggle-pill on" title="Automatically watch Windows PC clipboard">
-        <span class="t-dot"></span> PC Watch
+      <div class="footer-toggles">
+        <button id="watchToggleBtn" class="toggle-pill on" title="Automatically watch Windows PC clipboard">
+          <span class="t-dot"></span> PC Watch
+        </button>
+        <button id="remoteCopyToggleBtn" class="toggle-pill on" title="Automatically copy iPad clips to PC clipboard">
+          <span class="t-dot"></span> iPad → PC
+        </button>
+      </div>
+      <button id="folderBtn" class="folder-btn" title="Open received files folder">
+        <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        <span>Files</span>
       </button>
-      <button id="remoteCopyToggleBtn" class="toggle-pill on" title="Automatically copy iPad clips to PC clipboard">
-        <span class="t-dot"></span> iPad → PC
-      </button>
-      <button id="folderBtn" class="text-btn" title="Open received files folder">📁 Files</button>
     </footer>
   </div>
 
   <!-- Full-Window Drop Overlay -->
   <div id="dropOverlay" class="drop-overlay hidden">
     <div class="drop-box">
-      <div class="drop-icon">📂</div>
+      <div class="drop-icon-wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      </div>
       <div class="drop-title">Drop to Copy &amp; Send</div>
-      <div class="drop-sub">Images, PDFs, or any file</div>
+      <div class="drop-sub">Images, PDFs, ZIPs, or any file</div>
     </div>
   </div>
 

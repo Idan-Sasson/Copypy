@@ -61,8 +61,8 @@ BASE_DIR = Path(__file__).parent
 ICON_PATH = BASE_DIR / "static" / "icons" / "icon-192.png"
 LOG_PATH = CERTS_DIR / "desktop_app.log"
 DEFAULT_LOCAL_PORT = 8787
-TRAY_POPUP_WIDTH = 340
-TRAY_POPUP_HEIGHT = 500
+TRAY_POPUP_WIDTH = 348
+TRAY_POPUP_HEIGHT = 532
 HOVER_DWELL_SECONDS = 0.50
 SPI_GETWORKAREA = 0x0030
 VK_LBUTTON = 0x01
@@ -1472,7 +1472,7 @@ class ReceiveIndicatorHUD:
                 # Do NOT set hud.TopMost = True (WinForms TopMost setter omits SWP_NOACTIVATE);
                 # instead apply WS_EX_TOPMOST + HWND_TOPMOST via SetWindowPos(..., SWP_NOACTIVATE).
                 hud.StartPosition = FormStartPosition.Manual
-                hud.BackColor = Color.FromArgb(255, 15, 23, 42)
+                hud.BackColor = Color.FromArgb(255, 255, 255, 255)
                 hud.Opacity = 0.0
                 hud.Size = Size(pw, ph)
                 hud.Location = Point(-10000, -10000)
@@ -1520,15 +1520,15 @@ class ReceiveIndicatorHUD:
                 # Pre-allocate GDI+ fonts/brushes/formats (pinned in self._refs)
                 title_font = Font("Segoe UI", 9.0, FontStyle.Bold)
                 sub_font = Font("Segoe UI", 8.0, FontStyle.Regular)
-                bg_brush = SolidBrush(Color.FromArgb(255, 15, 23, 42))
-                title_brush = SolidBrush(Color.FromArgb(255, 241, 245, 249))
-                sub_brush = SolidBrush(Color.FromArgb(255, 148, 163, 184))
-                green_dot = SolidBrush(Color.FromArgb(255, 34, 197, 94))
-                green_halo = SolidBrush(Color.FromArgb(64, 34, 197, 94))
-                green_pen = Pen(Color.FromArgb(170, 34, 197, 94), max(1.0, 1.25 * scale))
-                blue_dot = SolidBrush(Color.FromArgb(255, 56, 189, 248))
-                blue_halo = SolidBrush(Color.FromArgb(64, 56, 189, 248))
-                blue_pen = Pen(Color.FromArgb(170, 56, 189, 248), max(1.0, 1.25 * scale))
+                bg_brush = SolidBrush(Color.FromArgb(255, 255, 255, 255))
+                title_brush = SolidBrush(Color.FromArgb(255, 15, 23, 42))
+                sub_brush = SolidBrush(Color.FromArgb(255, 100, 116, 139))
+                green_dot = SolidBrush(Color.FromArgb(255, 16, 185, 129))
+                green_halo = SolidBrush(Color.FromArgb(46, 16, 185, 129))
+                green_pen = Pen(Color.FromArgb(140, 16, 185, 129), max(1.0, 1.2 * scale))
+                blue_dot = SolidBrush(Color.FromArgb(255, 37, 99, 235))
+                blue_halo = SolidBrush(Color.FromArgb(44, 37, 99, 235))
+                blue_pen = Pen(Color.FromArgb(130, 37, 99, 235), max(1.0, 1.2 * scale))
                 sf = StringFormat()
                 sf.Trimming = StringTrimming.EllipsisCharacter
                 sf.FormatFlags = StringFormatFlags.NoWrap
@@ -2050,7 +2050,7 @@ def main() -> None:
         on_top=True,
         focus=False,
         shadow=True,
-        background_color="#0c1120",
+        background_color="#f5f6fa",
     )
 
     # 2. Optional Movable Standalone Window (opens only when user clicks Pop Out / Undock)
@@ -2058,12 +2058,12 @@ def main() -> None:
         title="Copypy",
         url=win_url,
         js_api=bridge,
-        width=360,
-        height=560,
-        min_size=(300, 420),
+        width=368,
+        height=580,
+        min_size=(310, 440),
         resizable=True,
         hidden=True,
-        background_color="#0c1120",
+        background_color="#f5f6fa",
     )
 
     drag_monitor = TrayDragMonitor(tray_window)

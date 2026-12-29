@@ -110,6 +110,7 @@
     pinForm: document.getElementById("pinForm"),
     pinInput: document.getElementById("pinInput"),
     pinError: document.getElementById("pinError"),
+    themeBtn: document.getElementById("themeBtn"),
     connectBtn: document.getElementById("connectBtn"),
     connectModal: document.getElementById("connectModal"),
     ipadUrlText: document.getElementById("ipadUrlText"),
@@ -136,6 +137,20 @@
     serverUrlInput: document.getElementById("serverUrlInput"),
     saveEndpointsBtn: document.getElementById("saveEndpointsBtn"),
   };
+
+  // --- Theme ---
+  function applyTheme(theme) {
+    const t = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = t;
+    localStorage.setItem("copypy_theme", t);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute("content", t === "dark" ? "#111318" : "#f5f6fa");
+    if (el.themeBtn) {
+      el.themeBtn.querySelector(".ico-moon")?.classList.toggle("hidden", t === "dark");
+      el.themeBtn.querySelector(".ico-sun")?.classList.toggle("hidden", t !== "dark");
+    }
+  }
+  applyTheme(localStorage.getItem("copypy_theme") || "light");
 
   // --- Utilities ---
   let toastTimer = null;
@@ -1187,7 +1202,13 @@
     connectWebSocket();
   });
 
-  // Modals
+  // Modals & Theme
+  if (el.themeBtn) {
+    el.themeBtn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      applyTheme(next);
+    });
+  }
   el.connectBtn.addEventListener("click", () => el.connectModal.classList.remove("hidden"));
   el.settingsBtn.addEventListener("click", () => el.settingsModal.classList.remove("hidden"));
 
