@@ -450,6 +450,16 @@ button, input, textarea {
   color: var(--text);
 }
 
+.mini-btn.icon-chip.primary-icon {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.mini-btn.icon-chip.primary-icon:hover {
+  background: var(--primary);
+  color: #ffffff;
+}
+
 .text-btn {
   background: transparent;
   border: none;
