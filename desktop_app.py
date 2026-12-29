@@ -1444,9 +1444,9 @@ class ReceiveIndicatorHUD:
     Never steals focus, never interrupts typing/fullscreen apps, and makes zero sound.
     """
 
-    LOGICAL_W = 264
-    LOGICAL_H = 48
-    TARGET_OPACITY = 0.93
+    LOGICAL_W = 310
+    LOGICAL_H = 58
+    TARGET_OPACITY = 0.96
 
     def __init__(self) -> None:
         self._ui_form = None
@@ -1461,6 +1461,8 @@ class ReceiveIndicatorHUD:
         self._opacity: float = 0.0
         self._scale: float = 1.0
         self._region_size: Tuple[int, int] = (0, 0)
+        self._target_pos: Tuple[int, int, int, int] = (0, 0, 310, 58)
+        self._slide_progress: float = 1.0
         self._font_cache: Dict[float, Tuple[Any, Any]] = {}
         self._refs: List[Any] = []
 
@@ -1507,7 +1509,7 @@ class ReceiveIndicatorHUD:
                 # Do NOT set hud.TopMost = True (WinForms TopMost setter omits SWP_NOACTIVATE);
                 # instead apply WS_EX_TOPMOST + HWND_TOPMOST via SetWindowPos(..., SWP_NOACTIVATE).
                 hud.StartPosition = FormStartPosition.Manual
-                hud.BackColor = Color.FromArgb(255, 255, 255, 255)
+                hud.BackColor = Color.FromArgb(255, 15, 23, 42)
                 hud.Opacity = 0.0
                 hud.Size = Size(pw, ph)
                 hud.Location = Point(-10000, -10000)
@@ -1552,7 +1554,7 @@ class ReceiveIndicatorHUD:
                     self._scale = sc
                     self._region_size = (w_px, h_px)
                     old_reg = hud.Region
-                    rpath = _rounded_rect_path(0.0, 0.0, float(w_px), float(h_px), 12.0 * sc)
+                    rpath = _rounded_rect_path(0.0, 0.0, float(w_px), float(h_px), 15.0 * sc)
                     hud.Region = Region(rpath)
                     rpath.Dispose()
                     if old_reg is not None:
@@ -1565,8 +1567,8 @@ class ReceiveIndicatorHUD:
                     key = round(sc, 2)
                     pair = self._font_cache.get(key)
                     if pair is None:
-                        tf = Font("Segoe UI", float(12.2 * sc), FontStyle.Bold, GraphicsUnit.Pixel)
-                        sf_font = Font("Segoe UI", float(10.8 * sc), FontStyle.Regular, GraphicsUnit.Pixel)
+                        tf = Font("Segoe UI", float(14.0 * sc), FontStyle.Bold, GraphicsUnit.Pixel)
+                        sf_font = Font("Segoe UI", float(12.0 * sc), FontStyle.Regular, GraphicsUnit.Pixel)
                         pair = (tf, sf_font)
                         self._font_cache[key] = pair
                         self._refs.extend([tf, sf_font])
@@ -1575,14 +1577,14 @@ class ReceiveIndicatorHUD:
                 self._apply_region_fn = _apply_region
                 _apply_region(pw, ph, scale)
 
-                # Pre-allocate GDI+ brushes/formats (pinned in self._refs)
-                bg_brush = SolidBrush(Color.FromArgb(255, 255, 255, 255))
-                title_brush = SolidBrush(Color.FromArgb(255, 15, 23, 42))
-                sub_brush = SolidBrush(Color.FromArgb(255, 100, 116, 139))
+                # High-contrast dark pill with vibrant emerald/blue badge so it pops on both light and dark screens
+                bg_brush = SolidBrush(Color.FromArgb(255, 15, 23, 42))
+                title_brush = SolidBrush(Color.FromArgb(255, 248, 250, 252))
+                sub_brush = SolidBrush(Color.FromArgb(255, 148, 163, 184))
                 green_dot = SolidBrush(Color.FromArgb(255, 16, 185, 129))
-                green_halo = SolidBrush(Color.FromArgb(46, 16, 185, 129))
-                blue_dot = SolidBrush(Color.FromArgb(255, 37, 99, 235))
-                blue_halo = SolidBrush(Color.FromArgb(44, 37, 99, 235))
+                green_halo = SolidBrush(Color.FromArgb(60, 16, 185, 129))
+                blue_dot = SolidBrush(Color.FromArgb(255, 59, 130, 246))
+                blue_halo = SolidBrush(Color.FromArgb(60, 59, 130, 246))
                 sf = StringFormat()
                 sf.Trimming = StringTrimming.EllipsisCharacter
                 sf.FormatFlags = StringFormatFlags.NoWrap
@@ -1594,43 +1596,52 @@ class ReceiveIndicatorHUD:
                     g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit
                     w = float(hud.ClientSize.Width)
                     h = float(hud.ClientSize.Height)
-                    r = 12.0 * sc
+                    r = 15.0 * sc
 
-                    border_path = _rounded_rect_path(0.75, 0.75, w - 1.5, h - 1.5, r)
+                    border_path = _rounded_rect_path(1.0, 1.0, w - 2.0, h - 2.0, r)
                     g.FillPath(bg_brush, border_path)
                     is_copied = self._status == "copied"
-                    pen_color = Color.FromArgb(140, 16, 185, 129) if is_copied else Color.FromArgb(130, 37, 99, 235)
-                    border_pen = Pen(pen_color, max(1.0, 1.2 * sc))
+                    pen_color = Color.FromArgb(230, 16, 185, 129) if is_copied else Color.FromArgb(230, 59, 130, 246)
+                    border_pen = Pen(pen_color, max(1.8, 2.0 * sc))
                     g.DrawPath(border_pen, border_path)
                     border_pen.Dispose()
                     border_path.Dispose()
 
-                    # Glowing status dot on the left
-                    dot_d = 8.0 * sc
-                    halo_d = 16.0 * sc
-                    dot_cx = 17.0 * sc
-                    dot_cy = h / 2.0
+                    # Prominent glowing emerald/blue circle badge with crisp white checkmark
+                    badge_d = 24.0 * sc
+                    halo_d = 34.0 * sc
+                    cx = 26.0 * sc
+                    cy = h / 2.0
                     g.FillEllipse(
                         green_halo if is_copied else blue_halo,
-                        dot_cx - halo_d / 2.0,
-                        dot_cy - halo_d / 2.0,
+                        cx - halo_d / 2.0,
+                        cy - halo_d / 2.0,
                         halo_d,
                         halo_d,
                     )
                     g.FillEllipse(
                         green_dot if is_copied else blue_dot,
-                        dot_cx - dot_d / 2.0,
-                        dot_cy - dot_d / 2.0,
-                        dot_d,
-                        dot_d,
+                        cx - badge_d / 2.0,
+                        cy - badge_d / 2.0,
+                        badge_d,
+                        badge_d,
                     )
+                    check_pen = Pen(Color.FromArgb(255, 255, 255, 255), max(1.8, 2.2 * sc))
+                    if is_copied:
+                        g.DrawLine(check_pen, cx - 5.0 * sc, cy + 0.5 * sc, cx - 1.5 * sc, cy + 4.0 * sc)
+                        g.DrawLine(check_pen, cx - 1.5 * sc, cy + 4.0 * sc, cx + 5.5 * sc, cy - 3.5 * sc)
+                    else:
+                        g.DrawLine(check_pen, cx, cy - 5.0 * sc, cx, cy + 4.5 * sc)
+                        g.DrawLine(check_pen, cx - 4.0 * sc, cy + 1.0 * sc, cx, cy + 5.0 * sc)
+                        g.DrawLine(check_pen, cx + 4.0 * sc, cy + 1.0 * sc, cx, cy + 5.0 * sc)
+                    check_pen.Dispose()
 
                     # Two crisp truncated lines of text scaled for the active monitor's DPI
                     title_font, sub_font = _get_fonts(sc)
-                    text_x = 32.0 * sc
-                    text_w = max(40.0, w - text_x - (12.0 * sc))
-                    title_rect = RectangleF(text_x, 8.0 * sc, text_w, 17.0 * sc)
-                    sub_rect = RectangleF(text_x, 25.0 * sc, text_w, 16.0 * sc)
+                    text_x = 48.0 * sc
+                    text_w = max(50.0, w - text_x - (14.0 * sc))
+                    title_rect = RectangleF(text_x, 10.0 * sc, text_w, 20.0 * sc)
+                    sub_rect = RectangleF(text_x, 30.5 * sc, text_w, 18.0 * sc)
                     g.DrawString(self._title, title_font, title_brush, title_rect, sf)
                     g.DrawString(self._subtitle, sub_font, sub_brush, sub_rect, sf)
 
@@ -1638,20 +1649,27 @@ class ReceiveIndicatorHUD:
                 _user32.ShowWindow(hwnd, SW_HIDE)
 
                 anim_timer = Timer()
-                anim_timer.Interval = 20  # ~50 fps smooth fade
+                anim_timer.Interval = 18  # ~55 fps smooth slide + fade
 
                 def _on_tick(_s, _e) -> None:
                     now = time.monotonic()
                     if self._phase == "fade_in":
-                        self._opacity = min(self.TARGET_OPACITY, self._opacity + 0.16)
+                        self._opacity = min(self.TARGET_OPACITY, self._opacity + 0.14)
+                        self._slide_progress = min(1.0, self._slide_progress + 0.18)
                         hud.Opacity = self._opacity
-                        if self._opacity >= self.TARGET_OPACITY:
+                        tx, ty, tw, th = self._target_pos
+                        ease = 1.0 - (1.0 - self._slide_progress) ** 2
+                        offset_y = int(round((1.0 - ease) * (-16.0 * self._scale)))
+                        _user32.SetWindowPos(
+                            hwnd, HWND_TOPMOST, tx, ty + offset_y, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW
+                        )
+                        if self._opacity >= self.TARGET_OPACITY and self._slide_progress >= 1.0:
                             self._phase = "hold"
                     elif self._phase == "hold":
                         if now >= self._hold_until:
                             self._phase = "fade_out"
                     elif self._phase == "fade_out":
-                        self._opacity = max(0.0, self._opacity - 0.08)
+                        self._opacity = max(0.0, self._opacity - 0.07)
                         hud.Opacity = self._opacity
                         if self._opacity <= 0.0:
                             self._phase = "hidden"
@@ -1696,7 +1714,7 @@ class ReceiveIndicatorHUD:
         if not IS_WINDOWS or self._ui_form is None or self._hud is None or not self._hud_hwnd:
             return
         title, subtitle = _format_receive_hud_text(item, status=status)
-        hold_sec = 8.0 if status == "downloading" else 2.4
+        hold_sec = 8.0 if status == "downloading" else 3.2
 
         from System import Action  # type: ignore
 
@@ -1724,22 +1742,30 @@ class ReceiveIndicatorHUD:
                 if hasattr(self, "_apply_region_fn"):
                     self._apply_region_fn(pw, ph, scale)
 
-                top_margin = max(12, int(round(16 * scale)))
+                top_margin = max(14, int(round(18 * scale)))
                 px = w_left + max(0, (w_right - w_left - pw) // 2)
                 py = w_top + top_margin
+                self._target_pos = (px, py, pw, ph)
 
                 if self._phase == "hidden":
                     self._opacity = 0.0
+                    self._slide_progress = 0.0
                     self._hud.Opacity = 0.0
                     self._phase = "fade_in"
+                    start_y = py - int(round(16.0 * scale))
                 elif self._phase == "fade_out":
                     self._phase = "fade_in"
+                    self._slide_progress = 1.0
+                    start_y = py
+                else:
+                    self._slide_progress = 1.0
+                    start_y = py
 
                 _user32.SetWindowPos(
                     self._hud_hwnd,
                     HWND_TOPMOST,
                     px,
-                    py,
+                    start_y,
                     pw,
                     ph,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
