@@ -1459,6 +1459,9 @@ class ReceiveIndicatorHUD:
         self._phase: str = "hidden"  # "hidden" | "fade_in" | "hold" | "fade_out"
         self._hold_until: float = 0.0
         self._opacity: float = 0.0
+        self._scale: float = 1.0
+        self._region_size: Tuple[int, int] = (0, 0)
+        self._font_cache: Dict[float, Tuple[Any, Any]] = {}
         self._refs: List[Any] = []
 
     def attach_to_ui_form(self, ui_form) -> None:
@@ -1472,6 +1475,7 @@ class ReceiveIndicatorHUD:
             Color,
             Font,
             FontStyle,
+            GraphicsUnit,
             Point,
             RectangleF,
             Region,
@@ -1532,7 +1536,6 @@ class ReceiveIndicatorHUD:
                 except Exception:
                     pass
 
-                # Rounded pill window region
                 def _rounded_rect_path(x: float, y: float, w: float, h: float, r: float):
                     path = GraphicsPath()
                     d = r * 2.0
@@ -1543,45 +1546,69 @@ class ReceiveIndicatorHUD:
                     path.CloseFigure()
                     return path
 
-                radius = 12.0 * scale
-                region_path = _rounded_rect_path(0.0, 0.0, float(pw), float(ph), radius)
-                hud.Region = Region(region_path)
-                region_path.Dispose()
+                def _apply_region(w_px: int, h_px: int, sc: float) -> None:
+                    if self._region_size == (w_px, h_px) and abs(self._scale - sc) < 0.01:
+                        return
+                    self._scale = sc
+                    self._region_size = (w_px, h_px)
+                    old_reg = hud.Region
+                    rpath = _rounded_rect_path(0.0, 0.0, float(w_px), float(h_px), 12.0 * sc)
+                    hud.Region = Region(rpath)
+                    rpath.Dispose()
+                    if old_reg is not None:
+                        try:
+                            old_reg.Dispose()
+                        except Exception:
+                            pass
 
-                # Pre-allocate GDI+ fonts/brushes/formats (pinned in self._refs)
-                title_font = Font("Segoe UI", 9.0, FontStyle.Bold)
-                sub_font = Font("Segoe UI", 8.0, FontStyle.Regular)
+                def _get_fonts(sc: float):
+                    key = round(sc, 2)
+                    pair = self._font_cache.get(key)
+                    if pair is None:
+                        tf = Font("Segoe UI", float(12.2 * sc), FontStyle.Bold, GraphicsUnit.Pixel)
+                        sf_font = Font("Segoe UI", float(10.8 * sc), FontStyle.Regular, GraphicsUnit.Pixel)
+                        pair = (tf, sf_font)
+                        self._font_cache[key] = pair
+                        self._refs.extend([tf, sf_font])
+                    return pair
+
+                self._apply_region_fn = _apply_region
+                _apply_region(pw, ph, scale)
+
+                # Pre-allocate GDI+ brushes/formats (pinned in self._refs)
                 bg_brush = SolidBrush(Color.FromArgb(255, 255, 255, 255))
                 title_brush = SolidBrush(Color.FromArgb(255, 15, 23, 42))
                 sub_brush = SolidBrush(Color.FromArgb(255, 100, 116, 139))
                 green_dot = SolidBrush(Color.FromArgb(255, 16, 185, 129))
                 green_halo = SolidBrush(Color.FromArgb(46, 16, 185, 129))
-                green_pen = Pen(Color.FromArgb(140, 16, 185, 129), max(1.0, 1.2 * scale))
                 blue_dot = SolidBrush(Color.FromArgb(255, 37, 99, 235))
                 blue_halo = SolidBrush(Color.FromArgb(44, 37, 99, 235))
-                blue_pen = Pen(Color.FromArgb(130, 37, 99, 235), max(1.0, 1.2 * scale))
                 sf = StringFormat()
                 sf.Trimming = StringTrimming.EllipsisCharacter
                 sf.FormatFlags = StringFormatFlags.NoWrap
 
                 def _on_paint(_sender, args) -> None:
+                    sc = self._scale
                     g = args.Graphics
                     g.SmoothingMode = SmoothingMode.AntiAlias
                     g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit
                     w = float(hud.ClientSize.Width)
                     h = float(hud.ClientSize.Height)
-                    r = 12.0 * scale
+                    r = 12.0 * sc
 
                     border_path = _rounded_rect_path(0.75, 0.75, w - 1.5, h - 1.5, r)
                     g.FillPath(bg_brush, border_path)
                     is_copied = self._status == "copied"
-                    g.DrawPath(green_pen if is_copied else blue_pen, border_path)
+                    pen_color = Color.FromArgb(140, 16, 185, 129) if is_copied else Color.FromArgb(130, 37, 99, 235)
+                    border_pen = Pen(pen_color, max(1.0, 1.2 * sc))
+                    g.DrawPath(border_pen, border_path)
+                    border_pen.Dispose()
                     border_path.Dispose()
 
                     # Glowing status dot on the left
-                    dot_d = 8.0 * scale
-                    halo_d = 16.0 * scale
-                    dot_cx = 17.0 * scale
+                    dot_d = 8.0 * sc
+                    halo_d = 16.0 * sc
+                    dot_cx = 17.0 * sc
                     dot_cy = h / 2.0
                     g.FillEllipse(
                         green_halo if is_copied else blue_halo,
@@ -1598,11 +1625,12 @@ class ReceiveIndicatorHUD:
                         dot_d,
                     )
 
-                    # Two crisp truncated lines of text
-                    text_x = 32.0 * scale
-                    text_w = max(40.0, w - text_x - (12.0 * scale))
-                    title_rect = RectangleF(text_x, 7.0 * scale, text_w, 18.0 * scale)
-                    sub_rect = RectangleF(text_x, 24.5 * scale, text_w, 17.0 * scale)
+                    # Two crisp truncated lines of text scaled for the active monitor's DPI
+                    title_font, sub_font = _get_fonts(sc)
+                    text_x = 32.0 * sc
+                    text_w = max(40.0, w - text_x - (12.0 * sc))
+                    title_rect = RectangleF(text_x, 8.0 * sc, text_w, 17.0 * sc)
+                    sub_rect = RectangleF(text_x, 25.0 * sc, text_w, 16.0 * sc)
                     g.DrawString(self._title, title_font, title_brush, title_rect, sf)
                     g.DrawString(self._subtitle, sub_font, sub_brush, sub_rect, sf)
 
@@ -1643,17 +1671,15 @@ class ReceiveIndicatorHUD:
                         anim_timer,
                         _on_paint,
                         _on_tick,
-                        title_font,
-                        sub_font,
+                        _apply_region,
+                        _get_fonts,
                         bg_brush,
                         title_brush,
                         sub_brush,
                         green_dot,
                         green_halo,
-                        green_pen,
                         blue_dot,
                         blue_halo,
-                        blue_pen,
                         sf,
                     ]
                 )
@@ -1683,16 +1709,24 @@ class ReceiveIndicatorHUD:
                 self._status = status
                 self._hold_until = time.monotonic() + hold_sec
 
-                w_left, w_top, w_right, w_bottom = _get_primary_work_area()
-                scale = _get_primary_dpi_scale()
+                # Place at TOP-CENTER of whichever monitor the mouse cursor is currently on
+                cursor = _get_cursor_pos()
+                if cursor is not None:
+                    (w_left, w_top, w_right, _w_bottom), scale = _get_monitor_work_area_and_scale(
+                        cursor[0], cursor[1]
+                    )
+                else:
+                    w_left, w_top, w_right, _w_bottom = _get_primary_work_area()
+                    scale = _get_primary_dpi_scale()
+
                 pw = int(round(self.LOGICAL_W * scale))
                 ph = int(round(self.LOGICAL_H * scale))
-                margin = max(10, int(round(14 * scale)))
-                if _is_rtl_windows():
-                    px = w_left + margin
-                else:
-                    px = w_right - pw - margin
-                py = max(w_top + margin, w_bottom - ph - margin)
+                if hasattr(self, "_apply_region_fn"):
+                    self._apply_region_fn(pw, ph, scale)
+
+                top_margin = max(12, int(round(16 * scale)))
+                px = w_left + max(0, (w_right - w_left - pw) // 2)
+                py = w_top + top_margin
 
                 if self._phase == "hidden":
                     self._opacity = 0.0
