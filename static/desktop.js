@@ -735,6 +735,11 @@
     el.undockBtn.classList.remove("hidden");
     el.pinBtn.classList.add("hidden");
     el.trayBtn.title = "Hide tray popup";
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && window.pywebview?.api?.hide_tray_popup) {
+        window.pywebview.api.hide_tray_popup();
+      }
+    });
   }
 
   el.undockBtn.addEventListener("click", () => {

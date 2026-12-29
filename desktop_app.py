@@ -66,6 +66,7 @@ TRAY_POPUP_HEIGHT = 532
 HOVER_DWELL_SECONDS = 0.50
 SPI_GETWORKAREA = 0x0030
 VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
 MONITOR_DEFAULTTONEAREST = 2
 MDT_EFFECTIVE_DPI = 0
 HWND_TOPMOST = -1
@@ -578,6 +579,7 @@ class TrayDragMonitor:
         self._sensor_hwnd: Optional[int] = None
         self._sensor_armed: bool = False
         self._outgoing_drag: bool = False
+        self._shown_at: float = 0.0
 
     def set_outgoing_drag(self, active: bool) -> None:
         with self._lock:
@@ -735,6 +737,7 @@ class TrayDragMonitor:
     ) -> None:
         with self._lock:
             self._hide_after = None
+            self._shown_at = time.monotonic()
             if self._visible:
                 if not by_drag:
                     self._opened_by_drag = False
@@ -792,25 +795,59 @@ class TrayDragMonitor:
             if self._visible and self._opened_by_drag:
                 self._hide_after = time.monotonic() + 1.15
 
+    def _is_click_outside_popup(self, x: int, y: int) -> bool:
+        """Return True if (x, y) is outside both the tray popup window and Copypy's tray icon."""
+        with self._lock:
+            if not self._visible or self._opened_by_drag or self._outgoing_drag:
+                return False
+            if (time.monotonic() - self._shown_at) < 0.25:
+                return False
+
+        native = getattr(self.tray_window, "native", None)
+        if native is None or native.IsDisposed:
+            return False
+        hwnd = int(native.Handle.ToInt64())
+        # Don't hide while a modal dialog (SaveFileDialog / File Open picker) owns the popup
+        if not ctypes.windll.user32.IsWindowEnabled(hwnd):
+            return False
+
+        popup_rect = _get_window_rect(hwnd)
+        if popup_rect is not None and _point_in_rect(x, y, popup_rect, pad=2):
+            return False
+
+        # Don't hide on clicks directly on Copypy's tray icon (NotifyIcon.MouseClick toggles it)
+        icon_rect = self._get_effective_icon_rect()
+        if icon_rect is not None and _point_in_rect(x, y, icon_rect, pad=6):
+            return False
+
+        return True
+
     def _run(self) -> None:
         """
-        Arm the invisible OLE IDropTarget sensor directly over Copypy's tray icon ONLY while
-        the user holds Left Mouse Button starting from outside the taskbar.
-        Because the sensor uses real Windows OLE AllowDrop + DataFormats.FileDrop, it ONLY
-        triggers when actually carrying a file (0% false triggers on normal mouse holds!).
+        Monitor mouse presses to:
+        1. Close the tray popup automatically when clicking outside of it.
+        2. Arm the invisible OLE IDropTarget sensor over Copypy's tray icon ONLY while
+           dragging from outside the taskbar (0% false triggers on normal mouse holds).
         """
         user32 = ctypes.windll.user32
         pt = wintypes.POINT()
         was_down = False
+        was_rdown = False
         drag_from_outside = False
 
         while not self._stop.is_set():
-            time.sleep(0.05)
+            time.sleep(0.04)
             try:
                 is_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+                is_rdown = bool(user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
                 if not user32.GetCursorPos(ctypes.byref(pt)):
                     continue
                 x, y = pt.x, pt.y
+
+                # Click-outside-to-close for the tray popup (left or right click)
+                if (is_down and not was_down) or (is_rdown and not was_rdown):
+                    if self._is_click_outside_popup(x, y):
+                        self.hide_popup()
 
                 if is_down and not was_down:
                     drag_from_outside = not _is_point_in_any_taskbar(x, y)
@@ -826,6 +863,7 @@ class TrayDragMonitor:
                             self._hide_after = time.monotonic() + 0.45
 
                 was_down = is_down
+                was_rdown = is_rdown
 
                 should_hide = False
                 with self._lock:
@@ -849,12 +887,6 @@ def _pick_local_port(preferred: int = DEFAULT_LOCAL_PORT) -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             return int(s.getsockname()[1])
-
-
-def _find_free_local_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _wait_for_port(host: str, port: int, timeout: float = 8.0) -> bool:
@@ -1441,7 +1473,6 @@ class ReceiveIndicatorHUD:
             Font,
             FontStyle,
             Point,
-            Rectangle,
             RectangleF,
             Region,
             Size,

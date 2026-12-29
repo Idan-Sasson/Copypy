@@ -31,7 +31,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 from pydantic import BaseModel
 
 try:
@@ -44,7 +44,6 @@ except ImportError:
 from certs import CA_CERT_PATH, CERTS_DIR, ensure_certificates, get_local_ips
 from clipboard_watcher import (
     IS_WINDOWS,
-    RECEIVED_FILES_DIR,
     ClipboardWatcher,
     read_windows_clipboard,
     save_received_file_safe,
@@ -758,13 +757,6 @@ async def desktop_ui(request: Request):
     return FileResponse(STATIC_DIR / "desktop.html", headers={"Cache-Control": "no-cache"})
 
 
-@app.get("/tray-drop")
-async def tray_drop_ui(request: Request):
-    if not _is_direct_localhost(request):
-        raise HTTPException(status_code=403, detail="Tray drop UI is local-only")
-    return FileResponse(STATIC_DIR / "tray_drop.html", headers={"Cache-Control": "no-cache"})
-
-
 @app.get("/manifest.json")
 async def manifest():
     return FileResponse(
@@ -1247,7 +1239,7 @@ async def websocket_endpoint(
         while True:
             raw = await websocket.receive_text()
             if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
-                await websocket.send_text(json.dumps({"type": "error", "message": "Payload too large (max 20 MB)"}))
+                await websocket.send_text(json.dumps({"type": "error", "message": f"Payload too large (max {MAX_FILE_MB} MB)"}))
                 continue
 
             try:
