@@ -1,18 +1,18 @@
-# Copypy — PC ↔ iPad Clipboard Sync
+# Copypy - PC <-> iPad Clipboard Sync
 
 A fast, compact clipboard sync app for **Windows PCs** and **iPad / iPhone** (PWA + Apple Shortcuts) supporting **text, images, PDFs, and any file** (up to 250 MB by default, configurable via `COPYPY_MAX_FILE_MB`).
 
 ## Features
 
 - **Compact Windows Desktop App (`desktop_app.py`)**:
-  - Native frameless **System Tray popup** anchored right above Copypy's tray icon (supports both LTR and Hebrew/Arabic RTL taskbars, Per-Monitor DPI v2 scaling).
+  - Native frameless **System Tray popup** anchored right above Copypy's tray icon (supports both LTR and Hebrew RTL taskbars, Per-Monitor DPI v2 scaling).
   - **Pop-Out (`🗗`)** button to undock into a movable, resizable window (with Always-on-Top pin).
-  - **Automatic Windows Clipboard Watcher**: `Ctrl+C`, `Win+Shift+S` screenshots, and copied image/PDF files sync automatically.
+  - **Automatic Windows Clipboard Watcher**: `Ctrl+C`, `Win+Shift+S` screenshots, and copied image/PDF/ZIP files sync automatically, with a subtle click-through floating HUD indicator when items arrive from iPad.
   - **OLE Drag-to-Tray**: hover a dragged file over Copypy's tray icon for 0.5s (or drop directly on it) to send immediately.
   - **Native Drag-Out**: drag images, PDFs, or files out of Latest/History straight into File Explorer, Desktop, or any website.
   - **Native Save As & Double-Click Open** in your default Windows apps + **Run at Windows Startup** toggle.
 - **iPad / iPhone PWA & Apple Shortcuts**:
-  - Works on **any Wi-Fi or 5G network** via a central Linux `homeserver` running Tailscale Funnel — **no VPN needed** on your iPad, iPhone, or Windows PCs.
+  - **Hybrid Local-First + Server Fallback**: sends directly over local Wi-Fi by default when on the same network, and automatically switches to your Linux `homeserver` (Tailscale Funnel) when away on 5G or another network - **no VPN needed** on your iPad, iPhone, or Windows PCs.
   - Full-screen tap-to-copy for text & images, plus Open / Share / Save for PDFs and files.
   - Built-in Apple Shortcut endpoints (`GET /api/latest` and `POST /api/push`, including HEIC photo support).
 
